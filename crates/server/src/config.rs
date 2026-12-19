@@ -112,7 +112,7 @@ impl Config {
                 get("LIVEKIT_API_SECRET", "devsecretdevsecretdevsecretdevsecret"),
                 opt("TISCORD_NODE_REGION").unwrap_or_else(|| "local".into()),
             ),
-            web_dir: get("TISCORD_WEB_DIR", "apps/ui/dist"),
+            web_dir: get("TISCORD_WEB_DIR", "../client/apps/ui/dist"),
             upload_dir: get("TISCORD_UPLOAD_DIR", "uploads"),
             seed_default_guild: env::var("TISCORD_SEED_DEFAULT_GUILD")
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))

@@ -13,7 +13,7 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}${{ inputs.component == 'client' && '-web' || '' }}
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   prepare:
@@ -81,8 +81,8 @@ jobs:
         id: build
         uses: docker/build-push-action@v7
         with:
-          context: ${{ inputs.component == 'client' && 'apps/ui' || '.' }}
-          file: ${{ inputs.component == 'client' && 'apps/ui/Dockerfile' || 'deploy/Dockerfile' }}
+          context: .
+          file: deploy/Dockerfile
           platforms: ${{ matrix.platform }}
           labels: ${{ needs.prepare.outputs.labels }}
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true

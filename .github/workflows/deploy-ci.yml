@@ -7,7 +7,6 @@ on:
       - deploy/**
       - scripts/**
       - apps/hybrid/**
-      - apps/ui/publish-web.sh
       - .github/workflows/deploy-ci.yml
   pull_request:
     paths: *deployment
@@ -22,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y python3-cryptography python3-aiohttp
+      - run: node --check apps/admin/app.js && node --check apps/hybrid/app.js
       - run: bash scripts/test-deploy.sh
       - run: |
           python3 -m py_compile scripts/*.py

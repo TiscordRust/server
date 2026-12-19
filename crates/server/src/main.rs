@@ -19,10 +19,10 @@ mod hybrid;
 mod key_auth;
 mod livekit;
 mod media;
-mod media_resolver;
 #[cfg(test)]
 mod media_tests;
 mod music;
+mod music_bridge;
 mod node_info;
 mod notifications;
 mod observability;
@@ -90,7 +90,7 @@ pub struct AppState {
     pub obs: observability::Observability,
     pub passkey_challenges: passkey::PasskeyChallengeStore,
     pub oidc_states: oidc::OidcStateStore,
-    pub music: music::MusicEngine,
+    pub music_bridge: music_bridge::MusicBridge,
     pub shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -436,6 +436,11 @@ pub fn router(state: AppState) -> Router {
             post(bots::regenerate_bot_token),
         )
         .route("/bots/{id}/invite", post(bots::invite_bot_to_guild))
+        .route("/bots/music-bridge", get(music_bridge::ws_upgrade))
+        .route(
+            "/bots/music-bridge/streams/{stream_id}",
+            post(music_bridge::upload_stream).layer(DefaultBodyLimit::disable()),
+        )
         .route("/guilds/{id}/apps", get(music::list_guild_apps))
         .route("/guilds/{id}/music/state", get(music::get_music_state))
         .route("/guilds/{id}/music/search", get(music::search_music))
@@ -657,7 +662,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
-    let music = music::MusicEngine::from_env(&config.upload_dir);
+    let music_bridge = music_bridge::MusicBridge::new();
     let mut state = AppState {
         db,
         authority,
@@ -675,7 +680,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         obs: observability::Observability::default(),
         passkey_challenges: passkey::PasskeyChallengeStore::default(),
         oidc_states: oidc::OidcStateStore::default(),
-        music,
+        music_bridge,
         shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     notifications::Push::initialize(&mut state).await?;
@@ -837,7 +842,7 @@ mod tests {
         config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
         node_info::init_node_info(&db, &config).await.unwrap();
-        let music = music::MusicEngine::from_env(&config.upload_dir);
+        let music_bridge = music_bridge::MusicBridge::new();
         AppState {
             db,
             authority: None,
@@ -855,7 +860,7 @@ mod tests {
             obs: observability::Observability::default(),
             passkey_challenges: passkey::PasskeyChallengeStore::default(),
             oidc_states: oidc::OidcStateStore::default(),
-            music,
+            music_bridge,
             shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -5148,7 +5153,7 @@ mod tests {
     async fn default_squad_seed_and_drag_sort() {
         let mut state = test_state().await;
         state.config.seed_default_guild = true;
-        let app = router(state);
+        let app = router(state.clone());
 
         // 1. First user registers on fresh deploy -> automatically gets default Squad Hub Server!
         let (t_owner, owner_id) = register(&app, "founder1").await;
@@ -5252,7 +5257,14 @@ mod tests {
         let dj_perms = dj_role["permissions"].as_i64().unwrap();
         assert_ne!(dj_perms & roles::PERM_MANAGE_MUSIC, 0);
         let dj_rid = dj_role["id"].as_str().unwrap().to_string();
-        let (_, mstate) = call(
+        let mirrored: String =
+            sqlx::query_scalar("SELECT dj_role_id FROM music_settings WHERE guild_id=?")
+                .bind(&gid)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(mirrored, dj_rid);
+        let (status, _) = call(
             &app,
             "GET",
             &format!("/api/guilds/{gid}/music/state"),
@@ -5260,7 +5272,7 @@ mod tests {
             Value::Null,
         )
         .await;
-        assert_eq!(mstate["settings"]["dj_role_id"], dj_rid);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
         // 2. Second user registers -> automatically joined into Squad, read-only in #tiscord-guide, cannot create servers!
         let (t_mem, _) = register(&app, "newcomer").await;
@@ -11032,6 +11044,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "set TISCORD_MUSIC_BOT_BIN to a standalone bot executable"]
     async fn music_bot_dj_roles_fair_queue_vote_skip_and_playlists() {
         let state = test_state().await;
         let app = router(state.clone());
@@ -11085,6 +11098,56 @@ mod tests {
         )
         .await;
         assert_eq!(st_assign, StatusCode::OK);
+
+        let (status, bot) = call(
+            &app,
+            "POST",
+            "/api/bots",
+            Some(&t_owner),
+            json!({"username":"player_bot"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let bot_id = bot["bot"]["id"].as_str().unwrap();
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&t_owner),
+            json!({"guild_id":gid}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = app.clone();
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let dir = std::env::temp_dir().join(new_id());
+        let mut child =
+            tokio::process::Command::new(std::env::var("TISCORD_MUSIC_BOT_BIN").unwrap())
+                .env("TISCORD_URL", format!("http://{addr}"))
+                .env("TISCORD_BOT_TOKEN", bot["token"].as_str().unwrap())
+                .env("MUSIC_BOT_ADMIN_ADDR", "127.0.0.1:0")
+                .env("MUSIC_BOT_ADMIN_PASSWORD", new_id())
+                .env("MUSIC_BOT_DATA_DIR", &dir)
+                .env_remove("DATABASE_URL")
+                .env_remove("MUSIC_BOT_CACHE_DIR")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state
+                .music_bridge
+                .bot_for_guild(&state.db, &gid)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("bot failed to connect");
 
         // Configure guild DJ role + FairQueue + 50% vote skip.
         let (st_cfg, cfg_body) = call(
@@ -11154,6 +11217,39 @@ mod tests {
         .await;
         assert_eq!(s1, StatusCode::OK);
         let u1_id = q1["state"]["queue"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(q1["added_count"], 1);
+        let url = q1["state"]["playback"]["current_track"]["stream_url"]
+            .as_str()
+            .unwrap();
+        assert!(url.contains("?st="));
+        // Seed the bot cache so the full streaming path is testable without a media provider.
+        std::fs::write(dir.join("cache/fixture.mp3"), b"0123456789").unwrap();
+        let db = sqlx::SqlitePool::connect(&format!("sqlite://{}/music_bot.db", dir.display()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE music_queue SET cached_file='fixture.mp3', status='ready' WHERE id=?")
+            .bind(&u1_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        db.close().await;
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(url)
+                    .header("range", "bytes=2-5")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers()["content-range"], "bytes 2-5/10");
+        assert_eq!(
+            &resp.into_body().collect().await.unwrap().to_bytes()[..],
+            b"2345"
+        );
 
         let (s2, q2) = call(
             &app,
@@ -11271,5 +11367,26 @@ mod tests {
         assert_eq!(after_end["playback"]["is_playing"], true);
         assert_eq!(after_end["playback"]["current_track"]["is_auto"], 1);
         assert_eq!(after_end["queue"].as_array().unwrap().len(), 1);
+        sqlx::query("INSERT INTO guild_bot_apps(guild_id,app_id,enabled) VALUES (?, 'music-player',0) ON CONFLICT(guild_id,app_id) DO UPDATE SET enabled=0").bind(&gid).execute(&state.db).await.unwrap();
+        assert!(
+            state
+                .music_bridge
+                .bot_for_guild(&state.db, &gid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/regenerate-token"),
+            Some(&t_owner),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.music_bridge.connected_bots_summary().await.is_empty());
+        child.kill().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

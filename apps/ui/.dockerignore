@@ -1,5 +1,0 @@
-node_modules
-dist
-tests
-sonora-wasm/target
-.env*

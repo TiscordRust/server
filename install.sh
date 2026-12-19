@@ -4,7 +4,7 @@
 #
 #  One command, fresh server, working Tiscord with HTTPS + voice:
 #
-#    curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/main/install.sh | sudo bash
+#    curl -fsSL https://raw.githubusercontent.com/TiscordRust/server/main/install.sh | sudo bash
 #
 #  Re-running the same command later UPDATES an existing install (your .env,
 #  database and uploads are kept).
@@ -30,8 +30,8 @@
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
 #    TISCORD_ADMIN_USER    first owner account                 (default: admin)
 #    TISCORD_ADMIN_PASS    owner password                      (default: random)
-#    TISCORD_IMAGE         server image                        (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
-#    TISCORD_WEB_IMAGE     web client image                    (default: <GHCR_MIRROR>/matindehghanian/tiscord-web:<branch>)
+#    TISCORD_IMAGE         server image                        (default: <GHCR_MIRROR>/tiscordrust/server:<branch>)
+#    TISCORD_WEB_IMAGE     web client image                    (default: <GHCR_MIRROR>/tiscordrust/client-web:<branch>)
 #    GHCR_MIRROR           GitHub registry host or mirror      (default: ghcr.io; Iran: ghcr-mirror.liara.ir or focker.ir/ghcr.io)
 #    TISCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
@@ -40,8 +40,9 @@
 # =============================================================================
 set -Eeuo pipefail
 
-TISCORD_REPO="${TISCORD_REPO:-https://github.com/MatinDehghanian/Tiscord.git}"
+TISCORD_REPO="${TISCORD_REPO:-https://github.com/TiscordRust/server.git}"
 TISCORD_BRANCH="${TISCORD_BRANCH:-main}"
+export TISCORD_WEB_CONTEXT="${TISCORD_WEB_CONTEXT:-https://github.com/TiscordRust/client.git#$TISCORD_BRANCH:apps/ui}"
 TISCORD_DIR="${TISCORD_DIR:-/opt/tiscord}"
 TISCORD_ROLE="${TISCORD_ROLE:-}"
 TISCORD_PRIMARY_URL="${TISCORD_PRIMARY_URL:-}"
@@ -262,6 +263,11 @@ fetch_code() {
       [ "$(git -C "$TISCORD_DIR" rev-parse HEAD)" = "$TISCORD_APPROVED_COMMIT" ] || die "Wrong revision"
       return
     fi
+    # Older installs follow the original monorepo, now the desktop client.
+    case "$(git -C "$TISCORD_DIR" remote get-url origin)" in
+      https://github.com/MatinDehghanian/Tiscord|https://github.com/MatinDehghanian/Tiscord.git|https://github.com/TiscordRust/client|https://github.com/TiscordRust/client.git)
+        git -C "$TISCORD_DIR" remote set-url origin "$TISCORD_REPO" ;;
+    esac
     git -C "$TISCORD_DIR" fetch --depth 1 origin "$TISCORD_BRANCH" -q
     git -C "$TISCORD_DIR" checkout -q -B "$TISCORD_BRANCH" FETCH_HEAD
     git -C "$TISCORD_DIR" reset -q --hard FETCH_HEAD
@@ -455,13 +461,20 @@ EOF
 configure_images() {
   local registry="${GHCR_MIRROR:-ghcr.io}" saved key repo image
   saved="$(env_get TISCORD_IMAGE)"
-  if [ -z "$GHCR_MIRROR" ] && [[ "$saved" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
+  if [ -z "$GHCR_MIRROR" ] && [[ "$saved" =~ ^(.+)/(tiscordrust/server|matindehghanian/tiscord):[^:/]+$ ]]; then
     registry="${BASH_REMATCH[1]}"
   fi
   for key in TISCORD_IMAGE TISCORD_WEB_IMAGE; do
-    repo=matindehghanian/tiscord
-    if [ "$key" = TISCORD_WEB_IMAGE ]; then repo=matindehghanian/tiscord-web; fi
+    repo=tiscordrust/server
+    if [ "$key" = TISCORD_WEB_IMAGE ]; then repo=tiscordrust/client-web; fi
     saved="$(env_get "$key")"
+    # Migrate only managed, floating tags. Leave explicit versions pinned.
+    case "$key:$saved" in
+      TISCORD_IMAGE:*/matindehghanian/tiscord:main|TISCORD_IMAGE:*/matindehghanian/tiscord:dev)
+        saved="${saved%/matindehghanian/tiscord:*}/$repo:${saved##*:}" ;;
+      TISCORD_WEB_IMAGE:*/matindehghanian/tiscord-web:main|TISCORD_WEB_IMAGE:*/matindehghanian/tiscord-web:dev)
+        saved="${saved%/matindehghanian/tiscord-web:*}/$repo:${saved##*:}" ;;
+    esac
     image="${!key:-}"
     if [ -z "$image" ]; then
       case "$saved" in
@@ -471,7 +484,7 @@ configure_images() {
       esac
     fi
     printf -v "$key" '%s' "$image"
-    if [ "$FRESH" = 0 ] && [ "$saved" != "$image" ]; then
+    if [ "$FRESH" = 0 ] && [ "$(env_get "$key")" != "$image" ]; then
       env_set "$key" "$image"
       ok "$key set to $image"
     fi
@@ -825,7 +838,7 @@ case "\${1:-help}" in
             if [ "\$branch" = HEAD ] || [ -z "\$branch" ]; then branch="\${TISCORD_BRANCH:-main}"; fi
             installer="\$(mktemp)"
             trap 'rm -f "\$installer"' EXIT
-            curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$branch/install.sh" > "\$installer"
+            curl -fsSL "https://raw.githubusercontent.com/TiscordRust/server/\$branch/install.sh" > "\$installer"
             if [ -f .env ] && grep -q '^LIVEKIT_UDP_START=' .env && ! grep -q 'LIVEKIT_UDP_START' "\$installer"; then
               echo "Update stopped. Published installer lacks support for this deployment's network settings." >&2
               exit 1

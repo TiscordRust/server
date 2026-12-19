@@ -146,7 +146,7 @@ async fn queue_sync_env(
     }
     if env_map.is_empty() {
         return Err(ApiError::BadRequest(
-            "no panel .env overrides saved yet; save settings in Environment or Music Studio first",
+            "no panel .env overrides saved yet; save settings in Environment first",
         ));
     }
     let id = new_id();
@@ -1158,13 +1158,13 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // Save one panel override (YouTube cookie).
+        // Save one panel override (LiveKit secret).
         let (st, _) = call(
             &app,
             "PUT",
             "/api/admin/config",
             Some(&panel),
-            json!({"values": {"TISCORD_YOUTUBE_COOKIE": "SAPISID=secret123; SID=abc"}}),
+            json!({"values": {"LIVEKIT_API_SECRET": "secret123"}}),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -1192,7 +1192,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let aid = qres["id"].as_str().unwrap().to_string();
 
-        // Admin list never leaks plaintext cookie secret!
+        // Admin list never leaks plaintext API secret!
         let (_, list_res) = call(
             &app,
             "GET",
@@ -1216,13 +1216,10 @@ mod tests {
         assert_eq!(poll_res["action"]["id"], aid);
         assert_eq!(poll_res["action"]["kind"], "sync_env");
         assert_eq!(poll_res["action"]["payload"]["recreate_tiscord"], true);
-        let pool = crate::media_resolver::parse_cookie_pool(
-            poll_res["action"]["payload"]["env"]["TISCORD_YOUTUBE_COOKIE"]
-                .as_str()
-                .unwrap(),
+        assert_eq!(
+            poll_res["action"]["payload"]["env"]["LIVEKIT_API_SECRET"],
+            "secret123"
         );
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].value, "SAPISID=secret123; SID=abc");
 
         // Agent reports completion.
         let (st, _) = call(

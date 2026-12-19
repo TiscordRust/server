@@ -23,18 +23,6 @@ HEX = re.compile("[a-f0-9]{40}")
 
 ALLOWED_SERVICES = ("tiscord", "livekit", "caddy", "hbbr", "regional")
 ALLOWED_ENV_KEYS = frozenset({
-    # Music & Resolver
-    "TISCORD_YOUTUBE_COOKIE",
-    "TISCORD_MUSIC_PROXY",
-    "SPOTIFY_CLIENT_ID",
-    "SPOTIFY_CLIENT_SECRET",
-    "SOUNDCLOUD_CLIENT_ID",
-    "TISCORD_INVIDIOUS_INSTANCES",
-    "TISCORD_PIPED_INSTANCES",
-    "TISCORD_YTDLP_SIDECAR_URL",
-    "TISCORD_YTDLP_SIDECAR_TOKEN",
-    "TISCORD_MUSIC_CACHE_LIMIT_MB",
-    "TISCORD_MUSIC_CACHE_DIR",
     # Identity & Network
     "TISCORD_NODE_NAME",
     "TISCORD_NODE_REGION",

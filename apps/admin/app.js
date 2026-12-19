@@ -427,17 +427,11 @@ async function overview(seq) {
       const pct = (used / sys.host.mem_total_bytes) * 100;
       meter(meters, "Host Memory", fmtGiB(used) + " / " + fmtGiB(sys.host.mem_total_bytes), pct, pct > 88 ? "bad" : pct > 72 ? "warn" : "ok");
     }
-    const cache = sys.storage.music_cache;
-    if (cache?.limit_bytes) {
-      const pct = (cache.total_bytes / cache.limit_bytes) * 100;
-      meter(meters, "Music Disk Cache (" + cache.file_count + " files)", fmtBytes(cache.total_bytes) + " / " + fmtBytes(cache.limit_bytes), pct, pct > 90 ? "warn" : "");
-    }
     hostPanel.append(meters);
     hostPanel.append(el("hr", null, "sep"));
     row(hostPanel, "SQLite Database", "WAL: " + fmtBytes(sys.storage.wal_bytes), el("span", fmtBytes(sys.storage.db_bytes), "mono"));
     row(hostPanel, "Uploads Directory", sys.storage.upload_files + " files in " + sys.upload_dir, el("span", fmtBytes(sys.storage.upload_bytes), "mono"));
     if (sys.host.load_avg) row(hostPanel, "Load Average (1m / 5m / 15m)", "Host uptime: " + fmtUptime(sys.host.uptime_secs), el("span", sys.host.load_avg, "mono"));
-    row(hostPanel, "Music Queues & Playlists", sys.counts.music_queue + " queued tracks · " + sys.counts.music_playlists + " playlists", pill("Studio", "indigo"));
   }
   grid.append(hostPanel);
 
@@ -493,7 +487,6 @@ async function configView(seq) {
 
   const cats = [
     ["all", "All (" + res.settings.length + ")"],
-    ["music", "Music & Resolver"],
     ["identity", "Identity & Network"],
     ["voice", "Voice & LiveKit"],
     ["observability", "Auth & Observability"],
@@ -503,7 +496,7 @@ async function configView(seq) {
 
   const bar = el("div", null, "toolbar");
   const search = el("input");
-  search.placeholder = "Filter by ENV key, label, or description (e.g. COOKIE, SPOTIFY, LIVEKIT)...";
+  search.placeholder = "Filter by ENV key, label, or description (e.g. DOMAIN, LIVEKIT)...";
   search.value = configQuery;
   search.oninput = () => {
     configQuery = search.value;
@@ -546,31 +539,6 @@ async function configView(seq) {
       }
       meta.append(keyLine, el("div", s.label, "env-label"), el("div", s.description, "env-desc"));
 
-      if (s.key === "TISCORD_YOUTUBE_COOKIE" && s.meta?.configured) {
-        const health = el("div", null, "env-key-line");
-        if (s.meta.pool_count) {
-          health.append(pill(s.meta.pool_count + " cookie profile(s) in pool", "indigo"));
-        }
-        health.append(
-          pill(s.meta.cookie_count + " keys", "info"),
-          pill(s.meta.looks_authenticated ? "Authenticated" : "Basic cookies", s.meta.looks_authenticated ? "ok" : "warn"),
-        );
-        if (s.meta.auth_keys?.length) {
-          health.append(el("small", "Auth: " + s.meta.auth_keys.join(", "), "mono"));
-        }
-        meta.append(health);
-      }
-
-      if (s.key === "TISCORD_MUSIC_PROXY" && s.meta?.configured) {
-        const pLine = el("div", null, "env-key-line");
-        pLine.append(
-          pill(s.meta.scheme.toUpperCase(), "indigo"),
-          pill(s.meta.remote_dns ? "Remote DNS" : "Local DNS", s.meta.remote_dns ? "ok" : "warn"),
-          el("small", s.meta.endpoint_redacted, "mono"),
-        );
-        meta.append(pLine);
-      }
-
       const ctrl = el("div", null, "env-ctrl");
       if (s.kind === "readonly") {
         let display = s.is_secret
@@ -590,7 +558,7 @@ async function configView(seq) {
         } else if (s.kind === "multiline" || s.kind === "urls") {
           const area = el("textarea", null, "mono-area");
           area.placeholder = s.is_secret
-            ? (s.is_set ? "Leave blank to keep current value, or paste new value to replace..." : (s.key === "TISCORD_YOUTUBE_COOKIE" ? "Paste raw Cookie header OR full Netscape cookies.txt..." : "Paste secret value..."))
+            ? (s.is_set ? "Leave blank to keep current value" : "Paste secret value...")
             : (s.kind === "urls" ? "https://example.com\nhttps://fallback.example.com" : "Enter value...");
           area.value = s.is_secret ? "" : (s.kind === "urls" ? s.value.split(",").filter(Boolean).join("\n") : s.value);
           ctrl.append(area);
@@ -697,610 +665,17 @@ async function music(seq) {
   const m = await api("music");
   if (seq !== renderSeq || !session) return;
 
-  const stats = el("div", null, "stats");
-  const ck = m.cookie || {};
-  const px = m.proxy || {};
-  const poolCount = m.cookie_pool_count ?? (ck.configured ? 1 : 0);
-  const healthyCount = m.cookie_healthy_count ?? poolCount;
-  stats.append(
-    statBox("Resolver Engine", "Native Rust", "Zero Python / yt-dlp / ffmpeg"),
-    statBox("Outbound Proxy", px.configured ? px.scheme.toUpperCase() : "Direct", px.configured ? px.endpoint_redacted : "No proxy configured"),
-    statBox("YouTube Cookies", poolCount ? (healthyCount + " / " + poolCount + " Ready") : "Not Set", poolCount ? ("Failover pool (" + m.cookie_source + ")") : "Add cookies below"),
-    statBox("Spotify API", m.spotify_secret_set ? "Official API" : "Embed Mode", m.spotify_secret_set ? "Client credentials ready" : "Key-free fallback active"),
-    statBox("Fallbacks", (m.invidious_instances.length + m.piped_instances.length), m.invidious_instances.length + " Invidious · " + m.piped_instances.length + " Piped"),
-    statBox("Disk Cache", fmtBytes(m.cache.total_bytes), m.cache.file_count + " files / " + fmtBytes(m.cache.limit_bytes)),
-  );
-  content.append(stats);
-
-  // --- Outbound Proxy (for filtered regions / Iran servers) ---
-  const proxyCard = card(
-    "Outbound Proxy (Bypass Filtering)",
-    "Route all music bot requests (YouTube, YT Music, SoundCloud, Spotify, Invidious/Piped, and audio downloads) through an HTTP, HTTPS, or SOCKS5 proxy. Recommended for servers in filtered regions — use socks5h:// so DNS resolution happens remotely on the proxy.",
-  );
-  const pHealth = el("div", null, "cookie-health");
-  if (px.configured) {
-    pHealth.append(
-      pill("Active · " + px.scheme.toUpperCase(), "ok"),
-      pill("Source: " + (m.proxy_source || "panel"), "indigo"),
-      pill(px.remote_dns ? "Remote DNS" : "Local DNS (prefer socks5h://)", px.remote_dns ? "ok" : "warn"),
-      ...(px.has_auth ? [pill("Auth Set", "info")] : []),
-      el("small", px.endpoint_redacted, "mono"),
-    );
-  } else {
-    pHealth.append(
-      pill("Direct Connection (No Proxy)", "warn"),
-      el("small", "Configure an HTTP or SOCKS5 proxy below if YouTube, SoundCloud, or Spotify are blocked on this server."),
-    );
-  }
-  proxyCard.append(pHealth);
-
-  if (isOwner) {
-    const pxForm = el("form", null, "toolbar");
-    const pxIn = el("input");
-    pxIn.type = "password";
-    pxIn.autocomplete = "off";
-    pxIn.placeholder = px.configured
-      ? "Enter new proxy URL to replace (credentials never shown back)..."
-      : "socks5h://127.0.0.1:1080  or  http://user:pass@proxy.example.com:8080";
-    pxIn.style.flex = "1 1 320px";
-    const pxSave = el("button", "Save & Apply Proxy");
-    pxForm.append(pxIn, pxSave);
-    if (m.proxy_source === "panel") {
-      const pxClear = el("button", "Clear Proxy", "danger btn-sm");
-      pxClear.type = "button";
-      pxClear.onclick = () => {
-        if (!confirm("Remove the music bot outbound proxy override?")) return;
-        run(async () => {
-          await api("music/proxy", "DELETE");
-          notice("Outbound proxy cleared — using direct/env connection");
-          await render();
-        });
-      };
-      pxForm.append(pxClear);
-    }
-    pxForm.onsubmit = e => {
-      e.preventDefault();
-      if (!pxIn.value.trim()) { notice("Enter a proxy URL first.", true); return; }
-      run(async () => {
-        await api("music/config", "PUT", { proxy_url: pxIn.value.trim() });
-        pxIn.value = "";
-        notice("Outbound proxy saved and applied live!");
-        await render();
-      });
-    };
-    proxyCard.append(pxForm);
-  }
-
-  if (canOperate) {
-    const pxTestBar = el("div", null, "controls-strip");
-    const pxTestOut = el("div");
-    action(pxTestBar, "Test Platform Connectivity", async () => {
-      const res = await api("music/proxy/test", "POST", {});
-      pxTestOut.replaceChildren();
-      const box = el("div", null, "preview");
-      box.append(el("strong", res.via_proxy ? ("Tested via proxy: " + (res.proxy?.endpoint_redacted || "active")) : "Tested via direct server connection (no proxy)"));
-      const list = el("div", null, "track-list");
-      for (const r of (res.results || [])) {
-        const item = el("div", null, "track-item");
-        const l = el("div");
-        l.append(el("strong", r.platform), el("small", r.error ? r.error : ("HTTP " + r.status + " · " + r.elapsed_ms + " ms")));
-        item.append(l, pill(r.ok ? ("OK · " + r.elapsed_ms + " ms") : (r.status ? "HTTP " + r.status : "Blocked / Error"), r.ok ? "ok" : "bad"));
-        list.append(item);
-      }
-      box.append(list);
-      pxTestOut.append(box);
-    });
-    proxyCard.append(pxTestBar, pxTestOut);
-  }
-
-  // --- Optional YouTube Sidecar (yt-dlp + bgutil PO-Token provider) ---
-  const sidecarCard = card(
-    "Optional YouTube Sidecar (yt-dlp + bgutil PO-Token)",
-    "Enables full native YouTube / YT Music downloads with PO Tokens & JS n-sig deciphering while reusing your outbound proxy and cookie pool. Start it with: docker compose --profile youtube up -d --build",
-  );
-  const scMeta = m.ytdlp_sidecar || {};
-  const scStatus = el("div", null, "controls-strip");
-  scStatus.append(
-    pill(scMeta.configured ? "Configured" : "Disabled (Native Mode)", scMeta.configured ? "ok" : ""),
-    ...(scMeta.url ? [pill(scMeta.url, "mono")] : []),
-    pill(scMeta.token_set ? "Bearer Token Set" : "No Token (Loopback)", scMeta.token_set ? "info" : ""),
-    pill("Source: " + (m.ytdlp_sidecar_source || "none"), ""),
-  );
-  sidecarCard.append(scStatus);
-  if (canEdit) {
-    const scForm = el("form", null, "toolbar");
-    const scUrlIn = el("input");
-    scUrlIn.placeholder = "http://127.0.0.1:4420";
-    scUrlIn.value = scMeta.url || "";
-    const scTokIn = el("input");
-    scTokIn.type = "password";
-    scTokIn.placeholder = scMeta.token_set ? "Token set (leave blank to keep)" : "Optional Bearer token";
-    const scSave = el("button", "Save Sidecar");
-    scForm.append(scUrlIn, scTokIn, scSave);
-    if (scMeta.configured) {
-      const scClear = el("button", "Disable", "danger");
-      scClear.type = "button";
-      scClear.onclick = () => {
-        run(async () => {
-          await api("music/sidecar", "DELETE");
-          notice("YouTube sidecar disabled — using native Rust resolver");
-          await render();
-        });
-      };
-      scForm.append(scClear);
-    }
-    scForm.onsubmit = e => {
-      e.preventDefault();
-      if (!scUrlIn.value.trim()) { notice("Enter a sidecar URL (e.g. http://127.0.0.1:4420).", true); return; }
-      run(async () => {
-        const body = { ytdlp_sidecar_url: scUrlIn.value.trim() };
-        if (scTokIn.value.trim()) body.ytdlp_sidecar_token = scTokIn.value.trim();
-        await api("music/config", "PUT", body);
-        scTokIn.value = "";
-        notice("YouTube sidecar configuration saved and applied live!");
-        await render();
-      });
-    };
-    sidecarCard.append(scForm);
-  }
-  if (canOperate) {
-    const scTestBar = el("div", null, "controls-strip");
-    const scTestOut = el("div");
-    action(scTestBar, "Test Sidecar Health", async () => {
-      const res = await api("music/sidecar/test", "POST", {});
-      scTestOut.replaceChildren();
-      const box = el("div", null, "preview");
-      const top = el("div", null, "controls-strip");
-      top.append(
-        pill(res.ok ? "Sidecar Healthy" : "Unavailable", res.ok ? "ok" : "bad"),
-        ...(res.latency_ms !== undefined ? [pill(res.latency_ms + " ms", "info")] : []),
-        ...(res.health?.yt_dlp ? [pill("yt-dlp " + res.health.yt_dlp, "indigo")] : []),
-        ...(res.health?.node !== undefined ? [pill(res.health.node ? "Node JS OK" : "No Node JS", res.health.node ? "ok" : "warn")] : []),
-        ...(res.health?.pot_ok !== undefined ? [pill(res.health.pot_ok ? "bgutil PO-Token OK" : ("bgutil: " + (res.health.pot_detail || "down")), res.health.pot_ok ? "ok" : "warn")] : []),
-      );
-      box.append(top);
-      if (res.error) box.append(el("pre", res.error));
-      scTestOut.append(box);
-    });
-    sidecarCard.append(scTestBar, scTestOut);
-  }
-
-  // Two-column Studio: Cookies on left, Providers & Cache on right
-  const grid = el("div", null, "grid-2");
-
-  // --- YouTube Cookie Failover Pool ---
-  const cookieCard = el("article");
-  const pool = m.cookies || [];
-  cookieCard.append(
-    el("h2", "YouTube / YT Music Cookie Pool"),
-    el("p", "Add multiple account cookies for automatic failover. If one hits bot-check, HTTP 403/429, or LOGIN_REQUIRED, it cools down automatically and the resolver switches to the next healthy cookie (max 20, AES-256-GCM encrypted)."),
-  );
-  const health = el("div", null, "cookie-health");
-  if (pool.length) {
-    health.append(
-      pill(healthyCount + " / " + pool.length + " Ready", healthyCount > 0 ? "ok" : "warn"),
-      pill("Source: " + m.cookie_source, "indigo"),
-      pill(ck.cookie_count + " total keys · " + fmtBytes(ck.byte_len), "info"),
-    );
-  } else {
-    health.append(pill("No YouTube cookies configured", "warn"), el("small", "Add one or more cookies to prevent throttling and enable auto-failover."));
-  }
-  cookieCard.append(health);
-
-  if (pool.length) {
-    const listBox = el("div", null, "track-list");
-    listBox.style.marginBottom = "14px";
-    pool.forEach((item, idx) => {
-      const h = item.health || {};
-      const st = item.stats || {};
-      const cardRow = el("div", null, "track-item");
-      cardRow.style.flexDirection = "column";
-      cardRow.style.alignItems = "stretch";
-      cardRow.style.gap = "6px";
-
-      const topLine = el("div", null, "controls-strip");
-      topLine.style.justifyContent = "space-between";
-      const left = el("div", null, "controls-strip");
-      left.append(
-        pill(idx === 0 ? "#1 Primary" : "#" + (idx + 1) + " Backup", idx === 0 ? "indigo" : ""),
-        el("strong", item.label),
-        pill(
-          h.state === "cooldown"
-            ? ("Cooldown " + Math.ceil((h.cooldown_secs_left || 0) / 60) + "m")
-            : h.state === "healthy" ? "Healthy" : "Untested",
-          h.state === "cooldown" ? "bad" : h.state === "healthy" ? "ok" : "",
-        ),
-        pill(st.looks_authenticated ? "Auth" : "Basic", st.looks_authenticated ? "ok" : "warn"),
-      );
-      topLine.append(left);
-
-      const detailText = st.cookie_count + " keys · " + fmtBytes(st.byte_len)
-        + " · ✓ " + (h.ok_count || 0) + " ok · ✕ " + (h.fail_count || 0) + " fail"
-        + (st.auth_keys?.length ? " · " + st.auth_keys.join(", ") : "");
-      const metaEl = el("small", detailText, "mono");
-
-      cardRow.append(topLine, metaEl);
-      if (h.last_error) {
-        cardRow.append(el("small", "Last error: " + h.last_error));
-      }
-
-      if (isOwner || canOperate) {
-        const btns = el("div", null, "controls-strip");
-        if (isOwner && idx > 0) {
-          action(btns, "↑ Make Primary", async () => {
-            await api("music/cookies/" + enc(item.id) + "/move", "POST", { dir: "top" });
-            notice(item.label + " moved to primary");
-            await render();
-          });
-        }
-        if (h.state === "cooldown" || h.fail_count > 0) {
-          action(btns, "Reset Health", async () => {
-            await api("music/cookies/" + enc(item.id) + "/reset-health", "POST", {});
-            notice("Health & cooldown reset for " + item.label);
-            await render();
-          });
-        }
-        if (isOwner) {
-          action(btns, "Remove", async () => {
-            await api("music/cookies/" + enc(item.id), "DELETE");
-            notice("Removed " + item.label + " from pool");
-            await render();
-          }, true);
-        }
-        if (btns.childElementCount) cardRow.append(btns);
-      }
-      listBox.append(cardRow);
-    });
-    cookieCard.append(listBox);
-  }
-
-  if (isOwner) {
-    const pasteForm = el("form");
-    const lblIn = el("input");
-    lblIn.placeholder = "Label (e.g. Account 1 - Main, Account 2 - Backup)";
-    lblIn.maxLength = 48;
-    const area = el("textarea", null, "mono-area");
-    area.placeholder = "Paste either:\n1) Raw header: SAPISID=...; __Secure-3PAPISID=...; SID=...\n2) Full Netscape cookies.txt contents";
-    area.style.minHeight = "110px";
-    pasteForm.append(
-      el("label", "Add cookie label (optional)"), lblIn,
-      el("label", "Add cookie text (appends to pool; never shown back)"), area,
-    );
-    const pActs = el("div", null, "actions");
-    pActs.append(el("button", "Add Cookie to Pool"));
-    if (pool.length && m.cookie_source === "panel") {
-      const clearBtn = el("button", "Clear All Cookies", "danger btn-sm");
-      clearBtn.type = "button";
-      clearBtn.onclick = () => {
-        if (!confirm("Remove ALL cookies from the pool?")) return;
-        run(async () => {
-          await api("music/cookie", "DELETE");
-          notice("All cookies cleared");
-          await render();
-        });
-      };
-      pActs.append(clearBtn);
-    }
-    pasteForm.append(pActs);
-    pasteForm.onsubmit = e => {
-      e.preventDefault();
-      if (!area.value.trim()) { notice("Paste cookie data first.", true); return; }
-      run(async () => {
-        await api("music/cookies", "POST", { label: lblIn.value.trim(), cookie: area.value });
-        lblIn.value = "";
-        area.value = "";
-        notice("Cookie added to failover pool!");
-        await render();
-      });
-    };
-    cookieCard.append(pasteForm);
-
-    cookieCard.append(el("hr", null, "sep"));
-    const upForm = el("form");
-    const upNameIn = el("input");
-    upNameIn.placeholder = "Optional label (defaults to filename)";
-    upNameIn.maxLength = 48;
-    const upLabel = el("label", "Or upload Netscape cookies.txt file to pool");
-    const fileInput = el("input");
-    fileInput.type = "file";
-    fileInput.accept = ".txt,.cookies,text/plain";
-    upLabel.append(fileInput);
-    const uActs = el("div", null, "actions");
-    uActs.append(el("button", "Upload & Add to Pool", "secondary btn-sm"));
-    upForm.append(upNameIn, upLabel, uActs);
-    upForm.onsubmit = e => {
-      e.preventDefault();
-      const file = fileInput.files?.[0];
-      if (!file) { notice("Select a cookies.txt file first.", true); return; }
-      run(async () => {
-        const fd = new FormData();
-        if (upNameIn.value.trim()) fd.set("label", upNameIn.value.trim());
-        fd.set("file", file);
-        await api("music/cookies/upload", "POST", fd);
-        upNameIn.value = "";
-        notice("cookies.txt added to failover pool!");
-        await render();
-      });
-    };
-    cookieCard.append(upForm);
-  } else {
-    cookieCard.append(el("p", "Only the Installation Owner can add, reorder, or remove YouTube cookies."));
-  }
-  grid.append(cookieCard);
-
-  // --- Provider Keys, Fallbacks & Cache ---
-  const provCard = el("article");
-  provCard.append(
-    el("h2", "Providers, Fallbacks & Cache"),
-    el("p", "All changes apply live without restarting the server."),
-  );
-  const cacheMeters = el("div", null, "meter-list");
-  const cachePct = m.cache.limit_bytes ? (m.cache.total_bytes / m.cache.limit_bytes) * 100 : 0;
-  meter(cacheMeters, "Audio Cache Usage (" + m.cache.file_count + " files)", fmtBytes(m.cache.total_bytes) + " / " + fmtBytes(m.cache.limit_bytes), cachePct, cachePct > 90 ? "warn" : "ok");
-  provCard.append(cacheMeters);
-  if (canOperate) {
-    const utilBar = el("div", null, "controls-strip");
-    utilBar.style.margin = "12px 0 4px";
-    action(utilBar, "Clear Audio Cache", async () => {
-      const r = await api("music/cache/clear", "POST", {});
-      notice("Cleared " + r.removed_files + " file(s) (" + fmtBytes(r.freed_bytes) + " freed)");
-      await render();
-    }, true);
-    action(utilBar, "Refresh SoundCloud ID", async () => {
-      await api("music/soundcloud/refresh", "POST", {});
-      notice("SoundCloud client_id refreshed successfully");
-      await render();
-    });
-    provCard.append(utilBar);
-  }
-  provCard.append(el("hr", null, "sep"));
-
-  if (isOwner) {
-    const pForm = el("form");
-    const pf = el("div", null, "fields");
-    const spIdIn = field(pf, "Spotify Client ID", "sp_id", m.spotify_client_id || "", { required: false, placeholder: "Optional — improves large playlist matching", envNote: false });
-    const spSecIn = field(pf, "Spotify Client Secret", "sp_sec", "", { type: "password", required: false, autocomplete: "off", placeholder: m.spotify_secret_set ? "Configured — enter to replace" : "Optional", envNote: false });
-    const scIn = field(pf, "SoundCloud Client ID Override", "sc_id", "", { type: "password", required: false, autocomplete: "off", placeholder: m.soundcloud_override_set ? "Override active (enter to replace)" : "Leave empty for auto-discovery", envNote: false });
-    const limIn = field(pf, "Disk Cache Limit (MB)", "limit_mb", m.engine.cache_limit_mb, { type: "number", min: 64, max: 51200, envNote: false });
-    pForm.append(pf);
-
-    const fbGrid = el("div", null, "fields");
-    const invWrap = el("label", "Invidious Fallback URLs (one per line)");
-    const invArea = el("textarea", null, "mono-area");
-    invArea.placeholder = "https://invidious.example.org";
-    invArea.value = (m.invidious_instances || []).join("\n");
-    invWrap.append(invArea);
-
-    const pipedWrap = el("label", "Piped Fallback URLs (one per line)");
-    const pipedArea = el("textarea", null, "mono-area");
-    pipedArea.placeholder = "https://pipedapi.example.org";
-    pipedArea.value = (m.piped_instances || []).join("\n");
-    pipedWrap.append(pipedArea);
-
-    fbGrid.append(invWrap, pipedWrap);
-    pForm.append(fbGrid);
-
-    const pActs = el("div", null, "actions");
-    pActs.append(el("button", "Save Music Settings"));
-    pForm.append(pActs);
-    pForm.onsubmit = e => {
-      e.preventDefault();
-      run(async () => {
-        const body = {
-          spotify_client_id: spIdIn.value.trim(),
-          invidious_instances: invArea.value,
-          piped_instances: pipedArea.value,
-          cache_limit_mb: Number(limIn.value),
-        };
-        if (spSecIn.value.trim()) body.spotify_client_secret = spSecIn.value.trim();
-        if (scIn.value.trim()) body.soundcloud_client_id = scIn.value.trim();
-        await api("music/config", "PUT", body);
-        notice("Music resolver settings applied live");
-        await render();
-      });
-    };
-    provCard.append(pForm);
-  } else {
-    row(provCard, "Cache Directory", "", el("span", m.cache.cache_dir, "mono"));
-    row(provCard, "Invidious Fallbacks", "", el("span", m.invidious_instances.length ? m.invidious_instances.join(", ") : "None"));
-    row(provCard, "Piped Fallbacks", "", el("span", m.piped_instances.length ? m.piped_instances.join(", ") : "None"));
-  }
-  grid.append(provCard);
-  content.append(grid);
-
-  // --- Live Resolver Tester ---
-  if (canOperate) {
-    const testCard = card("Live Resolver & Search Tester", "Verify right now whether YouTube, YT Music, SoundCloud, or Spotify resolution works with your current cookies and fallbacks.");
-    const tForm = el("form", null, "toolbar");
-    const tInput = el("input");
-    tInput.placeholder = "Enter a song name OR paste a YouTube / YT Music / SoundCloud / Spotify URL...";
-    const tSrc = el("select");
-    tSrc.style.flex = "0 0 160px";
-    for (const [val, lbl] of [["auto", "Auto Detect"], ["ytmusic", "YT Music"], ["youtube", "YouTube"], ["soundcloud", "SoundCloud"]]) {
-      tSrc.add(new Option(lbl, val));
-    }
-    const tBtn = el("button", "Test Resolve");
-    const tOut = el("div");
-    tForm.onsubmit = e => {
-      e.preventDefault();
-      if (!tInput.value.trim()) return;
-      run(async () => {
-        const res = await api("music/test", "POST", { input: tInput.value.trim(), source: tSrc.value });
-        tOut.replaceChildren();
-        const box = el("div", null, "preview");
-        const top = el("div", null, "controls-strip");
-        top.append(
-          pill(res.ok ? "OK" : "FAILED", res.ok ? "ok" : "bad"),
-          pill(res.elapsed_ms + " ms", "info"),
-          ...(res.ok ? [pill(res.kind, "indigo"), pill(res.count + " track(s)", "")] : []),
-        );
-        box.append(top);
-        if (!res.ok) {
-          box.append(el("pre", res.error || "Unknown error"));
-        } else if (res.sample?.length) {
-          const list = el("div", null, "track-list");
-          for (const tr of res.sample) {
-            const item = el("div", null, "track-item");
-            const left = el("div");
-            left.append(el("strong", tr.title), el("small", (tr.artist || "Unknown artist") + " · " + tr.source + " · " + fmtDuration(tr.duration_ms)));
-            item.append(left, el("span", tr.source_url, "mono"));
-            list.append(item);
-          }
-          box.append(list);
-        }
-        tOut.append(box);
-      });
-    };
-    tForm.append(tInput, tSrc, tBtn);
-    testCard.append(tForm, tOut);
-
-    // --- YouTube Deep Diagnostics Matrix ---
-    const ytDbgCard = card(
-      "YouTube Debug Matrix",
-      "Tests every configured cookie (plus anonymous), every InnerTube client profile, Watch HTML, Invidious/Piped fallbacks, and SoundCloud fallback queries. Probes both bytes 0–1 and 300 KB to catch YouTube's 256 KiB PO-Token HTTP 403 gate. No cookie secrets or signed URLs are ever returned.",
-    );
-    const ytForm = el("form", null, "toolbar");
-    const ytInput = el("input");
-    ytInput.placeholder = "Paste a YouTube / YT Music URL, 11-char video ID, or song search query...";
-    const ytBtn = el("button", "Run YouTube Debug");
-    const ytOut = el("div");
-    const fmtProbe = v => {
-      if (v === null || v === undefined) return "—";
-      if (typeof v === "object") {
-        if ("Ok" in v) return String(v.Ok);
-        if ("Err" in v) return String(v.Err);
-      }
-      return String(v);
-    };
-    const verdictPill = v => {
-      switch (v) {
-        case "playable": return pill("Playable", "ok");
-        case "gated_256k": return pill("403 @ Tail (PO-Token)", "bad");
-        case "stream_403": return pill("403 @ Byte 0", "bad");
-        case "bot_check": return pill("Bot Check / Login", "warn");
-        case "ciphered_only": return pill("Ciphered Only", "warn");
-        case "api_error": return pill("API Error", "bad");
-        case "stream_err": return pill("Stream Error", "bad");
-        default: return pill(v || "No Audio", "");
-      }
-    };
-    ytForm.onsubmit = e => {
-      e.preventDefault();
-      if (!ytInput.value.trim()) return;
-      run(async () => {
-        ytOut.replaceChildren(el("p", "Running YouTube matrix across cookies, clients, and fallbacks…"));
-        const res = await api("music/youtube/debug", "POST", { input: ytInput.value.trim() });
-        ytOut.replaceChildren();
-        const box = el("div", null, "preview");
-        const top = el("div", null, "controls-strip");
-        top.append(
-          pill(res.ok ? "Playable Path Found" : "YouTube Blocked", res.ok ? "ok" : "bad"),
-          ...(res.video_id ? [pill("id: " + res.video_id, "mono")] : []),
-          pill(res.proxy?.configured ? ("Proxy: " + (res.proxy.endpoint_redacted || "active")) : "Direct (No Proxy)", res.proxy?.configured ? "info" : "warn"),
-          ...(res.summary ? [
-            pill(res.summary.playable + " playable", res.summary.playable > 0 ? "ok" : "bad"),
-            pill(res.summary.gated_256k + " gated@300K", res.summary.gated_256k > 0 ? "bad" : ""),
-            pill(res.summary.bot_check + " bot-check", res.summary.bot_check > 0 ? "warn" : ""),
-          ] : []),
-        );
-        box.append(top);
-        if (res.error) {
-          box.append(el("pre", res.error));
-        } else {
-          if (res.title) {
-            box.append(el("p", (res.artist ? res.artist + " — " : "") + res.title + (res.duration_ms ? " (" + fmtDuration(res.duration_ms) + ")" : "")));
-          }
-          if (res.diagnosis?.length) {
-            const diagList = el("ul");
-            for (const line of res.diagnosis) diagList.append(el("li", line));
-            box.append(diagList);
-          }
-          if (res.matrix?.length) {
-            makeTable(
-              box,
-              ["Cookie", "Client", "API", "Playability", "Formats", "0–1B", "Tail", "Flags", "Latency", "Verdict"],
-              res.matrix.map(r => {
-                const flags = r.url_flags
-                  ? [
-                      r.url_flags.client ? "c=" + r.url_flags.client : null,
-                      r.url_flags.has_n ? "n" : "no-n",
-                      r.url_flags.has_pot ? "pot" : "no-pot",
-                      r.url_flags.gcr ? "gcr=" + r.url_flags.gcr : null,
-                    ].filter(Boolean).join(" ")
-                  : "—";
-                const playTxt = [r.playability_status, r.playability_reason].filter(Boolean).join(": ") || "—";
-                const fmtTxt = r.audio_formats + " direct" + (r.ciphered_formats ? " / " + r.ciphered_formats + " ciphered" : "") + (r.picked_mime ? " (" + r.picked_mime + ")" : "");
-                return [
-                  r.cookie_label,
-                  r.profile,
-                  String(r.api_status ?? "—"),
-                  playTxt,
-                  fmtTxt,
-                  fmtProbe(r.probe_0_1),
-                  fmtProbe(r.probe_300k),
-                  flags,
-                  (r.latency_ms ?? 0) + " ms",
-                  verdictPill(r.verdict),
-                ];
-              }),
-            );
-          }
-          if (res.fallbacks?.length) {
-            box.append(el("h4", "Invidious / Piped Fallbacks"));
-            makeTable(
-              box,
-              ["Type", "Instance", "API", "300KB Probe", "Latency", "Status"],
-              res.fallbacks.map(f => [
-                f.kind,
-                f.instance,
-                String(f.api_status ?? "—"),
-                fmtProbe(f.probe_300k),
-                (f.latency_ms ?? 0) + " ms",
-                pill(f.ok ? "OK" : "Failed", f.ok ? "ok" : "bad"),
-              ]),
-            );
-          }
-          if (res.soundcloud_fallback?.queries?.length) {
-            box.append(el("h4", "SoundCloud Fallback Queries"));
-            const qWrap = el("div", null, "controls-strip");
-            for (const q of res.soundcloud_fallback.queries) qWrap.append(pill(q, "info"));
-            box.append(qWrap);
-            if (res.soundcloud_fallback.matches?.length) {
-              makeTable(
-                box,
-                ["Query", "Best Match", "Artist", "Duration", "Score", "Accepted"],
-                res.soundcloud_fallback.matches.map(sm => [
-                  sm.query,
-                  sm.title,
-                  sm.artist || "—",
-                  fmtDuration(sm.duration_ms),
-                  String(sm.score),
-                  pill(sm.accepted ? "Yes" : "No", sm.accepted ? "ok" : "warn"),
-                ]),
-              );
-            }
-          }
-        }
-        ytOut.append(box);
-      });
-    };
-    ytForm.append(ytInput, ytBtn);
-    ytDbgCard.append(ytForm, ytOut);
-  }
-
+  const info = card("External Music Bots", "Create a bot in Bot Apps under My Bot Accounts, invite it to a server and configure its token on the standalone service. Manage media sources and cache in the bot admin console.");
   // --- Per-Server Music Bots & Queue Control ---
   const guildCard = card("Server Music Bots & Queues", "Enable/disable the music bot per server, inspect active queues, trigger playback controls, and tune DJ/queue limits.");
   const detailHost = el("div");
   if (!m.guilds.length) {
     guildCard.append(el("p", "No servers exist yet."));
   } else {
-    makeTable(guildCard, ["Server", "App Status", "Now Playing", "Queue", "Mode", "Actions"], m.guilds.map(g => {
+    makeTable(guildCard, ["Server", "App Status", "Actions"], m.guilds.map(g => {
       const statusNode = g.is_encrypted
         ? pill("E2EE (Disabled)", "")
         : pill(g.app_enabled ? "Enabled" : "Disabled", g.app_enabled ? "ok" : "warn");
-      const nowNode = g.is_playing
-        ? pill("▶ " + (g.current_title || "Playing"), "ok")
-        : el("small", g.current_title || "Idle");
       const acts = el("div", null, "controls-strip");
       if (!g.is_encrypted && canToggleApp) {
         const tog = el("button", g.app_enabled ? "Disable" : "Enable", "ghost btn-sm");
@@ -1324,9 +699,6 @@ async function music(seq) {
       return [
         el("strong", g.name),
         statusNode,
-        nowNode,
-        g.queue_count + " tracks · " + g.playlist_count + " lists",
-        g.queue_mode + " / " + g.repeat_mode,
         acts,
       ];
     }));
@@ -1344,7 +716,7 @@ async function music(seq) {
       if (canOperate) {
         const ctrl = el("div", null, "controls-strip");
         for (const [act, lbl, danger] of [
-          [gs.settings.is_playing ? "pause" : "resume", gs.settings.is_playing ? "Pause" : "Resume", false],
+          [gs.playback.is_playing ? "pause" : "resume", gs.playback.is_playing ? "Pause" : "Resume", false],
           ["skip", "Skip", false],
           ["stop", "Stop", true],
           ["clear_queue", "Clear Queue", true],
@@ -1393,7 +765,7 @@ async function music(seq) {
           const item = el("div", null, "track-item");
           const l = el("div");
           l.append(
-            el("strong", (t.id === gs.settings.current_track_id ? "▶ " : "") + t.title),
+            el("strong", (t.id === gs.playback.current_track_id ? "▶ " : "") + t.title),
             el("small", (t.artist || "Unknown") + " · " + t.source + " · requested by " + (t.requested_by_name || "user") + " · " + fmtDuration(t.duration_ms)),
           );
           item.append(l, pill(t.status, t.status === "ready" || t.status === "playing" ? "ok" : t.status === "error" ? "bad" : ""));
@@ -1410,18 +782,10 @@ async function music(seq) {
     }
   }
 
-  // --- Registered Bot Accounts ---
-  const botCard = card("Registered Bot Accounts", "System and custom bot accounts across this installation.");
-  if (!m.bots.length) {
-    botCard.append(el("p", "No bot accounts registered yet."));
-  } else {
-    makeTable(botCard, ["Bot Username", "ID", "Bio", "Servers"], m.bots.map(b => [
-      el("strong", b.username),
-      el("code", b.id),
-      b.bio || "—",
-      String(b.guild_count),
-    ]));
-  }
+  if (!m.bots.length) info.append(el("p", "No music bots connected."));
+  else makeTable(info, ["Bot", "ID", "Version", "Servers at connection"], m.bots.map(b => [
+    b.username, b.bot_id, b.version, String(b.guild_count)
+  ]));
 }
 
 // ---------- 4. INSTANCE POLICY ----------

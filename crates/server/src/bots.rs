@@ -175,6 +175,7 @@ pub async fn regenerate_bot_token(
         .await?;
 
     s.hub.disconnect_user(&bot_id).await;
+    s.music_bridge.disconnect(&bot_id).await;
     Ok(Json(json!({ "id": bot_id, "token": raw_token })))
 }
 
@@ -222,6 +223,7 @@ pub async fn delete_bot(
         .await?;
     tx.commit().await?;
     s.hub.disconnect_user(&bot_id).await;
+    s.music_bridge.disconnect(&bot_id).await;
 
     for (gid,) in guilds {
         crate::roles::broadcast_roster_viewers(

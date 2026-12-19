@@ -24,19 +24,6 @@ jobs:
           tool: cargo-audit
       - name: Audit root Cargo workspace
         run: cargo audit
-      - name: Audit desktop Cargo workspace
-        run: cargo audit --file apps/desktop/Cargo.lock
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/ui/package-lock.json
-      - name: Audit apps/ui npm dependencies
-        working-directory: apps/ui
-        run: npm audit --audit-level=high
-      - name: Audit apps/desktop npm dependencies
-        working-directory: apps/desktop
-        run: npm audit --audit-level=high
 
   codeql:
     runs-on: ubuntu-latest

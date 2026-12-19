@@ -27,7 +27,7 @@
 | سرور | [مسیریابی](crates/server/src/main.rs) و [خطاها](crates/server/src/error.rs) | `cargo test --locked -p tiscord-server` |
 | دسکتاپ | [چرخهٔ برنامه](apps/desktop/src-tauri/src/lib.rs) و [پیکربندی](apps/desktop/src-tauri/tauri.conf.json) | `cargo check --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-desktop` و آزمون روی سیستم‌عامل هدف |
 | انتشار | [CI](.github/workflows/ci.yml) و [Release](.github/workflows/release.yml) | مراحل تغییرکرده را محلی یا در اجرای آزمایشی بدون انتشار بررسی کن |
-| معماری | [امنیت](SECURITY.md) و [توپولوژی نودها](docs/NODE_ARCHITECTURE.md) | اثر تغییر بر کلاینت قدیمی، دادهٔ موجود و حالت چندنودی را ثبت کن |
+| معماری | [امنیت](SECURITY.md) و [توپولوژی نودها](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md) | اثر تغییر بر کلاینت قدیمی، دادهٔ موجود و حالت چندنودی را ثبت کن |
 
 ## P0 — پایداری و کنترل دسترسی
 

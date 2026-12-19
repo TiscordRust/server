@@ -1,5 +1,5 @@
 **
-!apps/ui/package*.json
+!deploy/hybrid-assets/package*.json
 !apps/hybrid/*
 !scripts/peer.py
 !scripts/hybrid.py

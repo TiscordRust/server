@@ -5,28 +5,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-  - package-ecosystem: "cargo"
-    directory: "/apps/desktop"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
   - package-ecosystem: "npm"
-    directory: "/apps/ui"
+    directory: "/deploy/hybrid-assets"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-  - package-ecosystem: "npm"
-    directory: "/apps/desktop"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
   - package-ecosystem: "docker"
     directory: "/deploy"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-  - package-ecosystem: "docker"
-    directory: "/apps/ui"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5

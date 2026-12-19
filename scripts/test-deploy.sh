@@ -209,8 +209,8 @@ TISCORD_BUILD_LOCAL=0
 FRESH=0
 printf 'TISCORD_IMAGE=mirror.example/ghcr.io/matindehghanian/tiscord:dev\n' > "$DEPLOY/.env"
 configure_images
-[[ $(env_get TISCORD_IMAGE) == mirror.example/ghcr.io/matindehghanian/tiscord:main ]]
-[[ $(env_get TISCORD_WEB_IMAGE) == mirror.example/ghcr.io/matindehghanian/tiscord-web:main ]]
+[[ $(env_get TISCORD_IMAGE) == mirror.example/ghcr.io/tiscordrust/server:main ]]
+[[ $(env_get TISCORD_WEB_IMAGE) == mirror.example/ghcr.io/tiscordrust/client-web:main ]]
 
 docker() {
   echo "$*" >> "$DEPLOY/calls"
@@ -258,22 +258,3 @@ configure_images
 if (update_component) 2>/dev/null; then exit 1; fi
 if grep -Eq 'compose (up|run|build)' "$DEPLOY/calls"; then exit 1; fi
 echo "Deployment routing passed"
-
-# Two consecutive publishes and a failed one must leave a complete, readable bundle.
-mkdir "$DEPLOY/bundle" "$DEPLOY/web"
-publish() { sh apps/ui/publish-web.sh "$DEPLOY/web" "$DEPLOY/bundle"; }
-echo first > "$DEPLOY/bundle/index.html"
-publish
-[[ $(cat "$DEPLOY/web/current/index.html") == first ]]
-echo second > "$DEPLOY/bundle/index.html"
-publish
-[[ $(cat "$DEPLOY/web/current/index.html") == second ]]
-: > "$DEPLOY/bundle/index.html"
-if publish; then exit 1; fi
-[[ $(cat "$DEPLOY/web/current/index.html") == second ]]
-echo third > "$DEPLOY/bundle/index.html"
-publish
-[[ $(cat "$DEPLOY/web/current/index.html") == third ]]
-rm "$DEPLOY/web/current" "$DEPLOY/web/"{a,b}/index.html "$DEPLOY/bundle/index.html"
-rmdir "$DEPLOY/web/"{a,b} "$DEPLOY/web" "$DEPLOY/bundle"
-echo "Web bundle switch passed"

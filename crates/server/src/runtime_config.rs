@@ -1,15 +1,13 @@
 //! Encrypted runtime configuration store for the Superadmin panel.
 //!
 //! Lets installation owners inspect and override `.env` settings directly from
-//! `/admin/` without SSHing into the Linux host. Hot-reloadable settings (music
-//! resolver cookies/keys/fallbacks/cache limit, node identity, observability)
+//! `/admin/` without SSHing into the Linux host. Live settings (node identity and observability)
 //! take effect immediately; startup-bound settings are persisted encrypted and
 //! can be exported as a `.env` snippet for `deploy/.env` + restart.
 use crate::{
     AppState,
     admin::{self, PanelUser},
     error::{ApiError, ApiResult},
-    media_resolver::inspect_cookie_stats,
     now,
 };
 use serde_json::{Value, json};
@@ -19,7 +17,7 @@ use tiscord_crypto::{
     aes256gcm_decrypt, aes256gcm_encrypt, b64u_decode, b64u_encode, hkdf_sha256_32, random_bytes,
 };
 
-const MAX_VALUE_LEN: usize = 256 * 1024; // 256 KiB (ample for multi-cookie Netscape pools)
+const MAX_VALUE_LEN: usize = 256 * 1024; // 256 KiB
 
 #[derive(Clone, Copy)]
 pub struct SettingSpec {
@@ -35,117 +33,6 @@ pub struct SettingSpec {
 }
 
 pub const SPECS: &[SettingSpec] = &[
-    // --- Music & Resolver (100% live hot-reload) ---
-    SettingSpec {
-        key: "TISCORD_YOUTUBE_COOKIE",
-        category: "music",
-        label: "YouTube / YT Music Cookie",
-        description: "Accepts either a raw Cookie header or a full Netscape cookies.txt file export. Applied immediately to InnerTube player and watch page requests (never returned back to the browser).",
-        kind: "multiline",
-        is_secret: true,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_MUSIC_PROXY",
-        category: "music",
-        label: "Music Bot Outbound Proxy",
-        description: "Route all music resolver requests (YouTube, YT Music, SoundCloud, Spotify, fallbacks, audio downloads) through an HTTP, HTTPS, or SOCKS5 proxy. Recommended on filtered networks (use socks5h:// for remote DNS). Stored encrypted; credentials are never returned.",
-        kind: "secret",
-        is_secret: true,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "SPOTIFY_CLIENT_ID",
-        category: "music",
-        label: "Spotify Client ID",
-        description: "Optional official Spotify Web API Client ID for reliable large playlist/album metadata matching (falls back to key-free embed/oEmbed if unset).",
-        kind: "text",
-        is_secret: false,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "SPOTIFY_CLIENT_SECRET",
-        category: "music",
-        label: "Spotify Client Secret",
-        description: "Paired secret for Spotify Web API client-credentials auth. Stored encrypted with AES-256-GCM.",
-        kind: "secret",
-        is_secret: true,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "SOUNDCLOUD_CLIENT_ID",
-        category: "music",
-        label: "SoundCloud Client ID Override",
-        description: "Optional manual SoundCloud API v2 client_id. Leave empty to use automatic JS-bundle discovery and refresh.",
-        kind: "secret",
-        is_secret: true,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_INVIDIOUS_INSTANCES",
-        category: "music",
-        label: "Invidious Fallback Instances",
-        description: "One HTTP/HTTPS base URL per line (or comma-separated). Used automatically if YouTube blocks this server IP.",
-        kind: "urls",
-        is_secret: false,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_PIPED_INSTANCES",
-        category: "music",
-        label: "Piped Fallback Instances",
-        description: "One HTTP/HTTPS base URL per line (or comma-separated). Secondary fallback after InnerTube and Invidious.",
-        kind: "urls",
-        is_secret: false,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_YTDLP_SIDECAR_URL",
-        category: "music",
-        label: "YouTube Sidecar URL (yt-dlp + bgutil)",
-        description: "Optional loopback URL for the yt-dlp + bgutil PO-Token sidecar (e.g. http://127.0.0.1:4420). Enables full native YouTube Music downloads with PO Tokens & JS deciphering.",
-        kind: "url",
-        is_secret: false,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_YTDLP_SIDECAR_TOKEN",
-        category: "music",
-        label: "YouTube Sidecar Bearer Token",
-        description: "Optional shared secret token matching YTDLP_SIDECAR_TOKEN in the sidecar container. Stored encrypted.",
-        kind: "text",
-        is_secret: true,
-        live: true,
-        default_val: "",
-    },
-    SettingSpec {
-        key: "TISCORD_MUSIC_CACHE_LIMIT_MB",
-        category: "music",
-        label: "Music Disk Cache Limit (MB)",
-        description: "Maximum LRU disk cache size for resolved audio files (64–51200 MB). Applied immediately on next download.",
-        kind: "number",
-        is_secret: false,
-        live: true,
-        default_val: "1024",
-    },
-    SettingSpec {
-        key: "TISCORD_MUSIC_CACHE_DIR",
-        category: "music",
-        label: "Music Cache Directory",
-        description: "Custom directory path for cached audio files (defaults to <upload_dir>/music-cache). Export to .env and restart to move.",
-        kind: "text",
-        is_secret: false,
-        live: false,
-        default_val: "",
-    },
     // --- Node Identity & Network ---
     SettingSpec {
         key: "TISCORD_NODE_NAME",
@@ -378,7 +265,7 @@ pub const SPECS: &[SettingSpec] = &[
         kind: "readonly",
         is_secret: false,
         live: false,
-        default_val: "apps/ui/dist",
+        default_val: "../client/apps/ui/dist",
     },
     SettingSpec {
         key: "TISCORD_UPLOAD_DIR",
@@ -536,18 +423,7 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
         )));
     }
     match spec.key {
-        "TISCORD_YOUTUBE_COOKIE" => {
-            let entries = crate::media_resolver::parse_cookie_pool(raw);
-            Ok(crate::media_resolver::serialize_cookie_pool(&entries))
-        }
-        "TISCORD_MUSIC_PROXY" => crate::media_resolver::validate_proxy_url(raw),
-        "TISCORD_YTDLP_SIDECAR_URL" => {
-            crate::media_resolver::normalize_sidecar_url(raw).map_err(ApiError::BadRequest)
-        }
-        "TISCORD_INVIDIOUS_INSTANCES"
-        | "TISCORD_PIPED_INSTANCES"
-        | "TISCORD_PUBLIC_URL"
-        | "TISCORD_CORS_ORIGINS" => {
+        "TISCORD_PUBLIC_URL" | "TISCORD_CORS_ORIGINS" => {
             let urls = split_urls(raw);
             for u in &urls {
                 let valid = if spec.key == "TISCORD_CORS_ORIGINS" {
@@ -565,17 +441,6 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
                 }
             }
             Ok(urls.join(","))
-        }
-        "TISCORD_MUSIC_CACHE_LIMIT_MB" => {
-            let n: u64 = raw.trim().parse().map_err(|_| {
-                ApiError::BadRequest("cache limit must be an integer (64-51200 MB)")
-            })?;
-            if !(64..=51_200).contains(&n) {
-                return Err(ApiError::BadRequest(
-                    "cache limit must be between 64 and 51200 MB",
-                ));
-            }
-            Ok(n.to_string())
         }
         "TISCORD_HBBR_PORT" => {
             let n: u16 = raw
@@ -635,34 +500,9 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
 }
 
 /// Applies all hot-reloadable panel overrides (falling back to env/defaults)
-/// to `MusicEngine`, `Observability`, and node identity columns.
+/// to `Observability`, and node identity columns.
 pub async fn apply_all(s: &AppState) -> ApiResult<()> {
     let overrides = load_overrides(&s.db, &s.config).await?;
-
-    let yt_cookie = effective_value("TISCORD_YOUTUBE_COOKIE", &overrides);
-    let proxy_url = effective_value("TISCORD_MUSIC_PROXY", &overrides);
-    let sc_id = effective_value("SOUNDCLOUD_CLIENT_ID", &overrides);
-    let inv = effective_value("TISCORD_INVIDIOUS_INSTANCES", &overrides)
-        .map(|v| split_urls(&v))
-        .unwrap_or_default();
-    let piped = effective_value("TISCORD_PIPED_INSTANCES", &overrides)
-        .map(|v| split_urls(&v))
-        .unwrap_or_default();
-    let sp_id = effective_value("SPOTIFY_CLIENT_ID", &overrides);
-    let sp_sec = effective_value("SPOTIFY_CLIENT_SECRET", &overrides);
-    let cache_mb = effective_value("TISCORD_MUSIC_CACHE_LIMIT_MB", &overrides)
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1024)
-        .clamp(64, 51_200);
-
-    let sidecar_url = effective_value("TISCORD_YTDLP_SIDECAR_URL", &overrides);
-    let sidecar_tok = effective_value("TISCORD_YTDLP_SIDECAR_TOKEN", &overrides);
-    s.music
-        .apply_runtime_config(
-            yt_cookie, proxy_url, sc_id, inv, piped, sp_id, sp_sec, cache_mb,
-        )
-        .await;
-    s.music.apply_sidecar_config(sidecar_url, sidecar_tok);
 
     let otel = effective_value("OTEL_EXPORTER_OTLP_ENDPOINT", &overrides);
     let metrics_tok = effective_value("TISCORD_METRICS_TOKEN", &overrides);
@@ -738,40 +578,7 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
         };
 
         let mut meta = json!({});
-        if spec.key == "TISCORD_YOUTUBE_COOKIE" {
-            let entries = eff
-                .as_deref()
-                .map(crate::media_resolver::parse_cookie_pool)
-                .unwrap_or_default();
-            let mut total_cookies = 0usize;
-            let mut total_bytes = 0usize;
-            let mut auth_keys: Vec<String> = Vec::new();
-            let mut looks_auth = false;
-            for e in &entries {
-                let st = inspect_cookie_stats(Some(&e.value));
-                total_cookies += st.cookie_count;
-                total_bytes += st.byte_len;
-                if st.looks_authenticated {
-                    looks_auth = true;
-                }
-                for k in st.auth_keys {
-                    if !auth_keys.iter().any(|x| x == &k) {
-                        auth_keys.push(k);
-                    }
-                }
-            }
-            meta = json!({
-                "configured": !entries.is_empty(),
-                "pool_count": entries.len(),
-                "cookie_count": total_cookies,
-                "byte_len": total_bytes,
-                "auth_keys": auth_keys,
-                "looks_authenticated": looks_auth,
-            });
-        } else if spec.key == "TISCORD_MUSIC_PROXY" {
-            let pinfo = crate::media_resolver::parse_proxy_info(eff.as_deref());
-            meta = serde_json::to_value(pinfo).unwrap_or(json!({}));
-        } else if spec.key == "TISCORD_JWT_SECRET" {
+        if spec.key == "TISCORD_JWT_SECRET" {
             meta = json!({
                 "secure": s.config.jwt_secret != "dev-secret-change-me" && s.config.jwt_secret.len() >= 16
             });
@@ -988,12 +795,6 @@ pub async fn system_diagnostics(s: &AppState) -> ApiResult<Value> {
     let messages_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
         .fetch_one(&s.db)
         .await?;
-    let music_queue_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_queue")
-        .fetch_one(&s.db)
-        .await?;
-    let music_playlists_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_playlists")
-        .fetch_one(&s.db)
-        .await?;
     let override_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_settings")
         .fetch_one(&s.db)
         .await?;
@@ -1017,7 +818,6 @@ pub async fn system_diagnostics(s: &AppState) -> ApiResult<Value> {
 
     let (upload_files, upload_bytes) =
         dir_size_bounded(std::path::Path::new(&s.config.upload_dir), 10_000).await;
-    let music_cache = s.music.cache_stats().await;
 
     // Best-effort Linux /proc host stats.
     let mut os_mem_total: Option<u64> = None;
@@ -1063,9 +863,6 @@ pub async fn system_diagnostics(s: &AppState) -> ApiResult<Value> {
     if s.config.media.default.key == "devkey" {
         warnings.push("LIVEKIT_API_KEY is set to default 'devkey'.");
     }
-    if !s.music.cookie_stats().configured {
-        warnings.push("No YouTube cookie configured — YouTube Music may throttle server IPs.");
-    }
 
     Ok(json!({
         "platform": std::env::consts::OS,
@@ -1080,8 +877,6 @@ pub async fn system_diagnostics(s: &AppState) -> ApiResult<Value> {
             "guilds": guilds_total,
             "channels": channels_total,
             "messages": messages_total,
-            "music_queue": music_queue_total,
-            "music_playlists": music_playlists_total,
             "runtime_overrides": override_count,
         },
         "storage": {
@@ -1089,7 +884,6 @@ pub async fn system_diagnostics(s: &AppState) -> ApiResult<Value> {
             "wal_bytes": wal_size_bytes,
             "upload_files": upload_files,
             "upload_bytes": upload_bytes,
-            "music_cache": music_cache,
         },
         "host": {
             "mem_total_bytes": os_mem_total,
@@ -1107,18 +901,18 @@ mod tests {
 
     #[test]
     fn seal_open_bind_setting_key_aad() {
-        let (ct, nonce) = seal("secret-key", "TISCORD_YOUTUBE_COOKIE", "SAPISID=123").unwrap();
+        let (ct, nonce) = seal("secret-key", "LIVEKIT_API_SECRET", "SAPISID=123").unwrap();
         assert_eq!(
-            open("secret-key", "TISCORD_YOUTUBE_COOKIE", &ct, &nonce).as_deref(),
+            open("secret-key", "LIVEKIT_API_SECRET", &ct, &nonce).as_deref(),
             Some("SAPISID=123")
         );
-        assert!(open("secret-key", "SPOTIFY_CLIENT_SECRET", &ct, &nonce).is_none());
-        assert!(open("wrong-secret", "TISCORD_YOUTUBE_COOKIE", &ct, &nonce).is_none());
+        assert!(open("secret-key", "TISCORD_METRICS_TOKEN", &ct, &nonce).is_none());
+        assert!(open("wrong-secret", "LIVEKIT_API_SECRET", &ct, &nonce).is_none());
     }
 
     #[test]
     fn validation_enforces_url_and_numeric_bounds() {
-        let inv = find_spec("TISCORD_INVIDIOUS_INSTANCES").unwrap();
+        let inv = find_spec("TISCORD_CORS_ORIGINS").unwrap();
         assert_eq!(
             validate_and_normalize(inv, "https://inv1.example.com/\nhttps://inv2.example.com")
                 .unwrap(),
@@ -1126,20 +920,8 @@ mod tests {
         );
         assert!(validate_and_normalize(inv, "ftp://bad.example.com").is_err());
 
-        let lim = find_spec("TISCORD_MUSIC_CACHE_LIMIT_MB").unwrap();
-        assert_eq!(validate_and_normalize(lim, "2048").unwrap(), "2048");
-        assert!(validate_and_normalize(lim, "10").is_err());
-
         let cc = find_spec("TISCORD_NODE_COUNTRY").unwrap();
         assert_eq!(validate_and_normalize(cc, "ir").unwrap(), "IR");
         assert!(validate_and_normalize(cc, "IRAN").is_err());
-
-        let px = find_spec("TISCORD_MUSIC_PROXY").unwrap();
-        assert!(px.is_secret && px.live);
-        assert_eq!(
-            validate_and_normalize(px, "socks5h://u:p@127.0.0.1:1080").unwrap(),
-            "socks5h://u:p@127.0.0.1:1080"
-        );
-        assert!(validate_and_normalize(px, "ftp://bad:21").is_err());
     }
 }

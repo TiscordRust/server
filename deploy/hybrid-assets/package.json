@@ -1,0 +1,7 @@
+{
+  "name": "tiscord-hybrid-assets",
+  "private": true,
+  "dependencies": {
+    "livekit-client": "2.26.3"
+  }
+}

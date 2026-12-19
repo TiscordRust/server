@@ -9,6 +9,7 @@ deploy/livekit.generated.yaml
 deploy/docker-compose.override.yml
 backup-*.tar.gz
 *.log
+__pycache__/
 node_modules
 apps/desktop/src-tauri/gen
 apps/desktop/src-tauri/target
