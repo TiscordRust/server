@@ -479,9 +479,34 @@ async function configView(seq) {
     headActions,
   );
 
-  if (res.restart_pending_keys?.length) {
+  const voiceKeys = res.external_voice_keys || [];
+  const voiceFields = new Map();
+  if (voiceKeys.length) {
+    const status = el("div", null, "env-desc");
+    const box = el("div", null, "banner");
+    box.append(el("strong", "External LiveKit"), el("p",
+      "Enter all four values in Voice & LiveKit, including the secret. Save together, drain calls and restart the API. No .env export is needed for these four settings. Tests use the running configuration."));
+    if (isOwner) {
+      action(box, "Check active voice server", async () => {
+        status.textContent = "Checking RoomService…";
+        const check = await api("voice/check", "POST", {});
+        const result = {
+          connected: "RoomService connected. The control URL and credentials work.",
+          unconfigured: "Voice is disabled. Save the four settings and restart.",
+          failed: "RoomService failed. Check DNS, TLS, the control URL and the key pair."
+        };
+        status.textContent = result[check.control] + (check.last_webhook
+          ? " Last signed webhook: " + new Date(check.last_webhook * 1000).toLocaleString()
+          : " No signed webhook since startup. Join a test call and check the edge webhook destination.");
+      });
+      box.append(status);
+    }
+    top.append(box);
+  }
+  const pending = res.restart_pending_keys?.filter(key => !voiceKeys.includes(key)) || [];
+  if (pending.length) {
     const banner = el("div", null, "banner warn");
-    banner.append(el("span", res.restart_pending_keys.length + " startup-bound override(s) saved (" + res.restart_pending_keys.join(", ") + "). Export to deploy/.env and restart tiscord-server to apply them."));
+    banner.append(el("span", pending.length + " startup-bound override(s) saved (" + pending.join(", ") + "). Export to deploy/.env and restart tiscord-server to apply them."));
     top.append(banner);
   }
 
@@ -509,6 +534,7 @@ async function configView(seq) {
   top.append(listHost);
 
   const drawRows = () => {
+    voiceFields.clear();
     listHost.replaceChildren();
     const q = configQuery.trim().toLowerCase();
     const filtered = res.settings.filter(s => {
@@ -578,7 +604,19 @@ async function configView(seq) {
         const acts = el("div", null, "env-actions");
         const saveBtn = el("button", "Save", "btn-sm");
         saveBtn.type = "button";
+        if (voiceKeys.includes(s.key)) {
+          voiceFields.set(s.key, readVal);
+          saveBtn.textContent = "Save LiveKit settings";
+        }
         saveBtn.onclick = () => run(async () => {
+          if (voiceKeys.includes(s.key)) {
+            if (voiceFields.size !== voiceKeys.length) throw new Error("Clear the filter and enter all four LiveKit settings.");
+            const values = Object.fromEntries(voiceKeys.map(key => [key, voiceFields.get(key)().trim()]));
+            await api("config", "PUT", { values });
+            notice("LiveKit saved. Restart the API after calls end.");
+            await render();
+            return;
+          }
           const val = readVal();
           if (s.is_secret && !val.trim()) {
             throw new Error("Enter a new secret value to save, or click Clear/Reset to remove it.");

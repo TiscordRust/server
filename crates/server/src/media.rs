@@ -51,11 +51,12 @@ pub struct Backend {
 #[derive(Clone)]
 pub struct Registry {
     pub default: Backend,
+    pub last_default_webhook: Arc<std::sync::atomic::AtomicI64>,
     extras: Arc<HashMap<String, Backend>>,
     routes: Arc<HashMap<String, Vec<String>>>,
 }
 
-fn valid_origin(raw: &str, scheme: &str) -> bool {
+pub(crate) fn valid_origin(raw: &str, scheme: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|url| {
         url.scheme() == scheme
             && url.host().is_some()
@@ -116,7 +117,93 @@ impl Backend {
     }
 }
 
+// Only explicitly external installations consume the encrypted panel settings.
+// Never combine a key from one source with another operator's endpoint.
+pub async fn configure(db: &SqlitePool, config: &mut crate::config::Config) -> Result<(), String> {
+    match crate::config::media_mode().as_str() {
+        "external" => configure_external(db, config).await?,
+        "local" => {}
+        _ => return Err("TISCORD_MEDIA_MODE must be local or external".into()),
+    }
+    if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
+        config.media.load(Path::new(&path))?;
+    }
+    Ok(())
+}
+
+pub const EXTERNAL_KEYS: [&str; 4] = [
+    "LIVEKIT_URL",
+    "LIVEKIT_HTTP_URL",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+];
+
+pub(crate) async fn configure_external(
+    db: &SqlitePool,
+    config: &mut crate::config::Config,
+) -> Result<(), String> {
+    let keys = EXTERNAL_KEYS;
+    let overrides = crate::runtime_config::load_overrides(db, config)
+        .await
+        .map_err(|_| "cannot read voice settings")?;
+    let panel = keys.iter().any(|key| overrides.contains_key(*key));
+    let values = keys.map(|key| {
+        if panel {
+            overrides
+                .get(key)
+                .map(|row| row.0.clone())
+                .unwrap_or_default()
+        } else {
+            std::env::var(key).unwrap_or_default()
+        }
+    });
+    config.media = Registry::external(
+        values,
+        config
+            .node_region
+            .clone()
+            .unwrap_or_else(|| "external".into()),
+    );
+    if !config.media.default.is_active() {
+        tracing::warn!(
+            "Voice disabled: configure the four external LiveKit settings and restart the API"
+        );
+    }
+    Ok(())
+}
+
 impl Registry {
+    pub(crate) fn external([url, control, key, secret]: [String; 4], region: String) -> Self {
+        if valid_origin(&url, "wss")
+            && valid_origin(&control, "https")
+            && valid_name(&key)
+            && key != "devkey"
+            && secret.len() >= 32
+            && secret != "devsecretdevsecretdevsecretdevsecret"
+        {
+            return Self::new(url, control, key, secret, region);
+        }
+        let mut registry = Self::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            region,
+        );
+        registry.default.status = Status::Disabled;
+        registry
+    }
+
+    pub fn require_default(&self) -> ApiResult<()> {
+        if self.default.is_active() {
+            Ok(())
+        } else {
+            Err(ApiError::ServiceUnavailable(
+                "No default voice server configured",
+            ))
+        }
+    }
+
     pub fn new(
         public_url: String,
         control_url: String,
@@ -125,6 +212,7 @@ impl Registry {
         region: String,
     ) -> Self {
         Self {
+            last_default_webhook: Default::default(),
             default: Backend {
                 id: DEFAULT.into(),
                 region,
@@ -225,6 +313,7 @@ impl Registry {
 
     pub fn backend(&self, id: &str) -> ApiResult<&Backend> {
         if id == DEFAULT {
+            self.require_default()?;
             return Ok(&self.default);
         }
         self.extras
@@ -236,7 +325,7 @@ impl Registry {
         self.extras
             .values()
             .chain([&self.default])
-            .find(|b| b.key == issuer)
+            .find(|b| !b.key.is_empty() && b.key == issuer)
             .ok_or(ApiError::Unauthorized)
     }
 
@@ -366,7 +455,7 @@ pub async fn current<'a>(s: &'a AppState, channel: &str) -> ApiResult<(&'a Backe
     match row {
         Some((id, room)) => Ok((s.config.media.backend(&id)?, room)),
         // Legacy rooms may have been running before the migration.
-        None => Ok((&s.config.media.default, format!("voice-{channel}"))),
+        None => Ok((s.config.media.backend(DEFAULT)?, format!("voice-{channel}"))),
     }
 }
 
@@ -481,4 +570,40 @@ pub async fn close_rooms(s: &AppState, rooms: Vec<(String, String, String)>) {
         }
     });
     futures_util::future::join_all(futs).await;
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+
+    #[test]
+    fn external_voice_fails_closed_until_configured() {
+        let values = [
+            "wss://voice.example.org".into(),
+            "https://control.example.org".into(),
+            "edge01".into(),
+            "a".repeat(40),
+        ];
+        for i in 0..4 {
+            let mut partial = values.clone();
+            partial[i].clear();
+            let registry = Registry::external(partial, "DE".into());
+            assert!(matches!(
+                registry.backend(DEFAULT),
+                Err(ApiError::ServiceUnavailable(_))
+            ));
+            assert!(registry.for_issuer("").is_err());
+            assert!(crate::livekit::client_for(&registry.default).is_none());
+        }
+        let registry = Registry::external(values.clone(), "DE".into());
+        assert_eq!(registry.for_issuer("edge01").unwrap().public_url, values[0]);
+        assert!(registry.require_default().is_ok());
+        let mut insecure = values;
+        insecure[1] = "http://control.example.org".into();
+        assert!(
+            Registry::external(insecure, "DE".into())
+                .require_default()
+                .is_err()
+        );
+    }
 }

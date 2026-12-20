@@ -148,6 +148,41 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
     rm "$DEPLOY/.env" "$DEPLOY/livekit.generated.yaml"
   )
   TISCORD_DOMAIN=chat.example.com
+  # The two local components are independent. Core must retain keys on update.
+  for web in 0 1; do
+    for voice in 0 1; do
+      (
+        TISCORD_ROLE=core
+        TISCORD_LOCAL_WEB=$web
+        TISCORD_LOCAL_VOICE=$voice
+        TISCORD_WEB_ORIGIN=https://app.example.com
+        : > "$DEPLOY/calls"
+        main > "$DEPLOY/output"
+        [[ $(env_get TISCORD_ROLE) = core ]]
+        [[ $(env_get TISCORD_WEB_ORIGIN) = https://app.example.com ]]
+        secret="$(env_get TISCORD_JWT_SECRET)"
+        [[ -n "$secret" ]]
+        if [[ $web = 0 ]]; then
+          ! grep -q 'pull --quiet web' "$DEPLOY/calls" || exit 1
+          grep -q '/readyz' "$DEPLOY/calls"
+          if (TISCORD_UPDATE=web; main) >/dev/null 2>&1; then exit 1; fi
+        else
+          grep -q 'pull --quiet web' "$DEPLOY/calls"
+        fi
+        if [[ $voice = 0 ]]; then
+          [[ ! -e "$DEPLOY/livekit.generated.yaml" && -z $(env_get LIVEKIT_API_SECRET) ]]
+          if grep -Eq '7881|50000|lk.example.com' "$DEPLOY/output"; then exit 1; fi
+        else
+          [[ -s "$DEPLOY/livekit.generated.yaml" ]]
+        fi
+        main >/dev/null
+        [[ $(env_get TISCORD_JWT_SECRET) = "$secret" ]]
+        rm "$DEPLOY/.env"
+        if [[ $voice = 1 ]]; then rm "$DEPLOY/livekit.generated.yaml"; fi
+      )
+    done
+  done
+  if (TISCORD_ROLE=core; TISCORD_WEB_ORIGIN=https://bad.example.com/path; main) >/dev/null 2>&1; then exit 1; fi
   TISCORD_NODE_COUNTRY=DE
   TISCORD_NODE_REGION=Frankfurt
   TISCORD_NODE_NAME="Germany Server"

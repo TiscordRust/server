@@ -67,6 +67,7 @@ pub async fn start_call(
     AuthUser(me): AuthUser,
     Json(b): Json<StartCallBody>,
 ) -> ApiResult<Json<Value>> {
+    s.config.media.require_default()?;
     if b.peer_id == me {
         return Err(ApiError::BadRequest("cannot call yourself"));
     }
@@ -178,6 +179,7 @@ pub async fn call_token(
     AuthUser(me): AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    s.config.media.require_default()?;
     let row: CallRow = sqlx::query_as(
         "SELECT id, caller_id, callee_id, status, video, room, created_at FROM dm_calls WHERE id = ?",
     )

@@ -1,0 +1,3 @@
+{$TISCORD_DOMAIN} {
+    reverse_proxy 127.0.0.1:{$TISCORD_PORT:8080}
+}

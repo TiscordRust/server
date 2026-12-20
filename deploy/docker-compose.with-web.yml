@@ -1,0 +1,17 @@
+services:
+  web:
+    image: ${TISCORD_WEB_IMAGE:-ghcr.io/tiscordrust/client-web:main}
+    build:
+      context: "${TISCORD_WEB_CONTEXT:-https://github.com/TiscordRust/client.git#main:apps/ui}"
+    network_mode: none
+    volumes:
+      - tiscord-web:/srv/web
+    restart: "no"
+
+  tiscord:
+    environment:
+      TISCORD_WEB_DIR: /srv/web/current
+    volumes:
+      - tiscord-web:/srv/web:ro
+volumes:
+  tiscord-web:
