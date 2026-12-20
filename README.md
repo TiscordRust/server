@@ -46,7 +46,7 @@ Run `bash install.sh --plan` in a checkout to preview choices without root or ho
 | 5. Hybrid Node | `hybrid` | [Regional outage room](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#hybrid-outage-room) for approved browsers, local audio, and queued messages. |
 
 > [!IMPORTANT]
-> Deploying a **Germany Primary + Iran Edge/Hybrid** topology? Start with the [installation and verification guide](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal traffic and use the [backend registry](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#backend-registry), [room policy](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#room-policy), and [peer enrollment](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#peer-enrollment) for microphone-only regional calls.
+> Deploying a **Germany Primary + Iran Edge/Hybrid** topology? Start with the [installation and verification guide](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal traffic and use the [backend registry](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#backend-registry), [room policy](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#room-policy), and [peer enrollment](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#peer-enrollment) for regional channel calls.
 
 ---
 
