@@ -703,7 +703,7 @@ async function music(seq) {
   const m = await api("music");
   if (seq !== renderSeq || !session) return;
 
-  const info = card("External Music Bots", "Create a bot in Bot Apps under My Bot Accounts, invite it to a server and configure its token on the standalone service. Manage media sources and cache in the bot admin console.");
+  const info = card("External Music Bots", "Create a bot in Bot Apps under My Bot Accounts, select Link music only for the server and configure its token on the standalone service. Manage media sources and cache in the bot admin console.");
   // --- Per-Server Music Bots & Queue Control ---
   const guildCard = card("Server Music Bots & Queues", "Enable/disable the music bot per server, inspect active queues, trigger playback controls, and tune DJ/queue limits.");
   const detailHost = el("div");
@@ -711,11 +711,9 @@ async function music(seq) {
     guildCard.append(el("p", "No servers exist yet."));
   } else {
     makeTable(guildCard, ["Server", "App Status", "Actions"], m.guilds.map(g => {
-      const statusNode = g.is_encrypted
-        ? pill("E2EE (Disabled)", "")
-        : pill(g.app_enabled ? "Enabled" : "Disabled", g.app_enabled ? "ok" : "warn");
+      const statusNode = pill(g.app_enabled ? "Enabled" : "Disabled", g.app_enabled ? "ok" : "warn");
       const acts = el("div", null, "controls-strip");
-      if (!g.is_encrypted && canToggleApp) {
+      if (canToggleApp) {
         const tog = el("button", g.app_enabled ? "Disable" : "Enable", "ghost btn-sm");
         tog.type = "button";
         tog.onclick = () => run(async () => {
@@ -725,7 +723,7 @@ async function music(seq) {
         });
         acts.append(tog);
       }
-      if (!g.is_encrypted) {
+      {
         const mng = el("button", selectedMusicGuildId === g.id ? "Close" : "Manage", "secondary btn-sm");
         mng.type = "button";
         mng.onclick = () => {
@@ -821,7 +819,7 @@ async function music(seq) {
   }
 
   if (!m.bots.length) info.append(el("p", "No music bots connected."));
-  else makeTable(info, ["Bot", "ID", "Version", "Servers at connection"], m.bots.map(b => [
+  else makeTable(info, ["Bot", "ID", "Version", "Linked servers"], m.bots.map(b => [
     b.username, b.bot_id, b.version, String(b.guild_count)
   ]));
 }

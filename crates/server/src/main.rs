@@ -442,6 +442,7 @@ pub fn router(state: AppState) -> Router {
             post(music_bridge::upload_stream).layer(DefaultBodyLimit::disable()),
         )
         .route("/guilds/{id}/apps", get(music::list_guild_apps))
+        .route("/guilds/{id}/music/bot", put(music::set_music_bot))
         .route("/guilds/{id}/music/state", get(music::get_music_state))
         .route("/guilds/{id}/music/search", get(music::search_music))
         .route("/guilds/{id}/music/artists", get(music::search_artists))
@@ -11250,9 +11251,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn music_bot_link_is_scoped_and_revocable() {
+        let s = test_state().await;
+        let app = router(s.clone());
+        let (owner, _) = register(&app, "owner_link").await;
+        reserve_primary(&s).await;
+        let (other, _) = register(&app, "other_link").await;
+        let (_, g) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner),
+            json!({"name":"Studio"}),
+        )
+        .await;
+        assert_eq!(g["is_encrypted"], true);
+        let gid = g["id"].as_str().unwrap();
+        let (_, bot) = call(
+            &app,
+            "POST",
+            "/api/bots",
+            Some(&owner),
+            json!({"username":"player_link"}),
+        )
+        .await;
+        let id = bot["bot"]["id"].as_str().unwrap();
+        let path = format!("/api/guilds/{gid}/music/bot");
+        let body = json!({"bot_id":id});
+        assert!(
+            !call(&app, "PUT", &path, Some(&other), body.clone())
+                .await
+                .0
+                .is_success()
+        );
+        assert_eq!(
+            call(&app, "PUT", &path, Some(&owner), body).await.0,
+            StatusCode::OK
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM guild_members WHERE guild_id=? AND user_id=?")
+                .bind(gid)
+                .bind(id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        let (_, apps) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/apps"),
+            Some(&owner),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(apps["music_bot"]["id"], id);
+        assert_eq!(
+            call(&app, "PUT", &path, Some(&owner), json!({"bot_id":""}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guild_music_links")
+            .fetch_one(&s.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     #[ignore = "set TISCORD_MUSIC_BOT_BIN to a standalone bot executable"]
     async fn music_bot_dj_roles_fair_queue_vote_skip_and_playlists() {
-        let state = legacy_guild_state().await;
+        let state = test_state().await;
         let app = router(state.clone());
 
         let (t_owner, _owner_id) = register(&app, "music_owner").await;
@@ -11317,10 +11386,10 @@ mod tests {
         let bot_id = bot["bot"]["id"].as_str().unwrap();
         let (status, _) = call(
             &app,
-            "POST",
-            &format!("/api/bots/{bot_id}/invite"),
+            "PUT",
+            &format!("/api/guilds/{gid}/music/bot"),
             Some(&t_owner),
-            json!({"guild_id":gid}),
+            json!({"bot_id":bot_id}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);

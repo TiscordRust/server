@@ -7,7 +7,7 @@
 //!
 //! Tiscord keeps:
 //! - Authoritative guild RBAC (`effective_permissions` + `music_settings.dj_role_id` mirror)
-//! - Post-Quantum E2EE guild exclusion (`is_encrypted == 0`)
+//! - Music-only authorization independent of chat membership
 //! - Rate limiting on user-facing music endpoints
 //! - Authoritative voice channel listener counts
 //! - HMAC-signed `/api/guilds/{id}/music/stream/{tid}?st=...` audio streaming proxy
@@ -49,18 +49,99 @@ impl MusicRole {
     }
 }
 
-async fn ensure_non_encrypted_guild(s: &AppState, guild_id: &str) -> ApiResult<()> {
-    let enc: Option<(i64,)> = sqlx::query_as("SELECT is_encrypted FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&s.db)
-        .await?;
-    let (is_enc,) = enc.ok_or(ApiError::NotFound)?;
-    if is_enc != 0 {
-        return Err(ApiError::BadRequest(
-            "server-side music bot is disabled in Post-Quantum E2EE servers",
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MusicLink {
+    bot_id: String,
+}
+
+/// Empty ID disconnects the player. No membership or device admission.
+pub async fn set_music_bot(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    AxumPath(guild_id): AxumPath<String>,
+    Json(body): Json<MusicLink>,
+) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
+    crate::roles::require_perm(
+        &s,
+        &guild_id,
+        &me,
+        PERM_MANAGE_SERVER,
+        "Manage Server required",
+    )
+    .await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT bot_id FROM guild_music_links WHERE guild_id=?")
+            .bind(&guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let id = body.bot_id.as_str();
+    if !id.is_empty() && previous.as_deref().is_some_and(|p| p != id) {
+        return Err(ApiError::Conflict(
+            "Disconnect the current player before linking another",
         ));
     }
-    Ok(())
+    if !id.is_empty() {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND is_bot=1 AND bot_owner_id=?2
+             AND bot_token_hash IS NOT NULL AND NOT EXISTS
+             (SELECT 1 FROM guild_bans WHERE guild_id=?3 AND user_id=?1))",
+        )
+        .bind(id)
+        .bind(&me)
+        .bind(&guild_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible {
+            return Err(ApiError::Forbidden(
+                "choose an active bot you own that is not banned",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO guild_music_links(guild_id,bot_id) VALUES(?,?)
+            ON CONFLICT(guild_id) DO UPDATE SET bot_id=excluded.bot_id",
+        )
+        .bind(&guild_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM guild_music_links WHERE guild_id=?")
+            .bind(&guild_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if let Some(bot_id) = previous
+        .as_deref()
+        .or_else(|| (!id.is_empty()).then_some(id))
+    {
+        s.music_bridge.refresh_links(&s.db, bot_id).await;
+    }
+    let event = if id.is_empty() {
+        "music.unlinked"
+    } else {
+        "music.linked"
+    };
+    crate::roles::log_audit(
+        &s,
+        &guild_id,
+        &me,
+        event,
+        (!id.is_empty()).then_some(id),
+        "Music only",
+    )
+    .await;
+    crate::roles::broadcast_guild_event(
+        &s,
+        &guild_id,
+        "music.link_changed",
+        &json!({"guild_id":guild_id}),
+    )
+    .await;
+    Ok(Json(json!({"bot_id":id})))
 }
 
 async fn get_dj_role_id(s: &AppState, guild_id: &str) -> ApiResult<Option<String>> {
@@ -339,7 +420,6 @@ pub async fn get_music_state(
     AuthUser(me): AuthUser,
     AxumPath(guild_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     Ok(Json(
@@ -353,7 +433,6 @@ pub async fn search_music(
     AxumPath(guild_id): AxumPath<String>,
     Query(q): Query<SearchQuery>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-search",
@@ -382,7 +461,6 @@ pub async fn search_artists(
     AxumPath(guild_id): AxumPath<String>,
     Query(q): Query<ArtistSearchQuery>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-artist-search",
@@ -411,7 +489,6 @@ pub async fn start_artist_radio(
     AxumPath(guild_id): AxumPath<String>,
     Json(b): Json<ArtistRadioBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-radio",
@@ -438,7 +515,6 @@ pub async fn enqueue_music(
     AxumPath(guild_id): AxumPath<String>,
     Json(b): Json<EnqueueBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-enqueue",
@@ -466,7 +542,6 @@ pub async fn move_queue_track(
     AxumPath((guild_id, track_id)): AxumPath<(String, String)>,
     Json(b): Json<MoveBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     let payload = json!({
@@ -484,7 +559,6 @@ pub async fn remove_queue_track(
     AuthUser(me): AuthUser,
     AxumPath((guild_id, track_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     Ok(Json(
@@ -504,7 +578,6 @@ pub async fn clear_queue(
     AuthUser(me): AuthUser,
     AxumPath(guild_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     Ok(Json(
@@ -518,7 +591,6 @@ pub async fn control_music(
     AxumPath(guild_id): AxumPath<String>,
     Json(b): Json<ControlBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     let payload = json!({
@@ -540,7 +612,6 @@ pub async fn update_music_settings(
     AxumPath(guild_id): AxumPath<String>,
     Json(b): Json<UpdateSettingsBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     if role != MusicRole::Admin {
         return Err(ApiError::Forbidden(
@@ -636,7 +707,6 @@ pub async fn create_playlist(
     AxumPath(guild_id): AxumPath<String>,
     Json(b): Json<CreatePlaylistBody>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     let payload = json!({
@@ -655,7 +725,6 @@ pub async fn delete_playlist(
     AuthUser(me): AuthUser,
     AxumPath((guild_id, playlist_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     Ok(Json(
@@ -675,7 +744,6 @@ pub async fn queue_playlist(
     AuthUser(me): AuthUser,
     AxumPath((guild_id, playlist_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    ensure_non_encrypted_guild(&s, &guild_id).await?;
     let role = resolve_music_role(&s, &guild_id, &me).await?;
     let actor = actor_json(&s, &guild_id, &me, role).await;
     Ok(Json(
@@ -706,6 +774,9 @@ pub async fn list_guild_apps(
         .await?
         .ok_or(ApiError::NotFound)?;
 
+    let music_bot:Option<(String,String)>=sqlx::query_as(
+        "SELECT u.id,u.username FROM guild_music_links l JOIN users u ON u.id=l.bot_id WHERE l.guild_id=?")
+        .bind(&guild_id).fetch_optional(&s.db).await?;
     let connected_bot = s.music_bridge.bot_for_guild(&s.db, &guild_id).await?;
     let bot_online = connected_bot.is_some();
     let engine_json = connected_bot
@@ -740,7 +811,7 @@ pub async fn list_guild_apps(
             b.username, b.version
         )
     } else {
-        "No external tiscord-music-bot is connected to this server yet. Create a bot in Bot Apps → My Bot Accounts and invite it here.".to_string()
+        "No external tiscord-music-bot is connected to this server yet. Create a bot in Bot Apps → My Bot Accounts and link it here.".to_string()
     };
 
     let built_in = json!([
@@ -750,8 +821,8 @@ pub async fn list_guild_apps(
             "tagline": tagline,
             "category": "Audio & Media",
             "ui_mode": "embedded_panel",
-            "available": is_enc == 0 && bot_online,
-            "enabled": is_enc == 0 && bot_online,
+            "available": bot_online,
+            "enabled": bot_online,
             "capabilities": capabilities,
             "engine": engine_json,
         }
@@ -798,6 +869,7 @@ pub async fn list_guild_apps(
     Ok(Json(json!({
         "guild_id": guild_id,
         "is_encrypted": is_enc != 0,
+        "music_bot": music_bot.map(|(id,username)|json!({"id":id,"username":username})),
         "can_manage_server": has_perm(perms, PERM_MANAGE_SERVER),
         "can_manage_music": has_perm(perms, PERM_MANAGE_MUSIC) || has_perm(perms, PERM_MANAGE_SERVER),
         "built_in_apps": built_in,
@@ -808,7 +880,6 @@ pub async fn list_guild_apps(
 // ---------- Superadmin Helpers (panel-authenticated) ----------
 
 pub async fn admin_guild_state(s: &AppState, guild_id: &str) -> ApiResult<Value> {
-    ensure_non_encrypted_guild(s, guild_id).await?;
     let actor = json!({
         "id": "superadmin",
         "username": "Superadmin",
@@ -836,7 +907,6 @@ pub async fn admin_update_settings(
     guild_id: &str,
     body: UpdateSettingsBody,
 ) -> ApiResult<Value> {
-    ensure_non_encrypted_guild(s, guild_id).await?;
     let actor = json!({
         "id": "superadmin",
         "username": "Superadmin",
@@ -847,7 +917,6 @@ pub async fn admin_update_settings(
 }
 
 pub async fn admin_control_guild(s: &AppState, guild_id: &str, action: &str) -> ApiResult<Value> {
-    ensure_non_encrypted_guild(s, guild_id).await?;
     let actor = json!({
         "id": "superadmin",
         "username": "Superadmin",

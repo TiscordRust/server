@@ -213,6 +213,10 @@ pub async fn delete_bot(
     .bind(&bot_id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM guild_music_links WHERE bot_id = ?")
+        .bind(&bot_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM guild_members WHERE user_id = ?")
         .bind(&bot_id)
         .execute(&mut *tx)
