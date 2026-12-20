@@ -59,6 +59,7 @@ pub struct GroupMessageOut {
     pub attachments: Vec<crate::uploads::AttachmentOut>,
     pub reply_to: Option<crate::rich::ReplyRef>,
     pub reactions: Vec<crate::rich::ReactionOut>,
+    pub legacy_plaintext: bool,
     pub encryption_version: i64,
     pub e2ee_epoch: Option<i64>,
     pub sender_device_id: Option<String>,
@@ -230,8 +231,6 @@ pub struct CreateGroupBody {
     pub name: Option<String>,
     #[serde(default)]
     pub member_ids: Vec<String>,
-    #[serde(default)]
-    pub is_encrypted: bool,
 }
 
 pub async fn create_group(
@@ -307,7 +306,7 @@ pub async fn create_group(
     .bind(&id)
     .bind(&resolved_name)
     .bind(&me)
-    .bind(i64::from(b.is_encrypted))
+    .bind(1_i64)
     .bind(ts)
     .execute(&mut *tx)
     .await?;
@@ -579,6 +578,7 @@ async fn insert_system_group_message(
         attachments: Vec::new(),
         reply_to: None,
         reactions: Vec::new(),
+        legacy_plaintext: false,
         encryption_version: 0,
         e2ee_epoch: None,
         sender_device_id: None,
@@ -609,6 +609,7 @@ struct GroupMessageRow {
     rep_id: Option<String>,
     rep_author: Option<String>,
     rep_content: Option<String>,
+    legacy_plaintext: bool,
     encryption_version: i64,
     e2ee_epoch: Option<i64>,
     sender_device_id: Option<String>,
@@ -664,6 +665,7 @@ impl GroupMessageRow {
             attachments,
             reply_to,
             reactions,
+            legacy_plaintext: self.legacy_plaintext,
             encryption_version: self.encryption_version,
             e2ee_epoch: self.e2ee_epoch,
             sender_device_id: self.sender_device_id,
@@ -676,7 +678,7 @@ const GROUP_MSG_SELECT: &str =
             m.content, m.system_event, m.created_at, m.edited_at,
             a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
             rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content,
-            m.encryption_version, m.e2ee_epoch, m.sender_device_id, rm.encryption_version AS rep_enc_ver
+            m.legacy_plaintext, m.encryption_version, m.e2ee_epoch, m.sender_device_id, rm.encryption_version AS rep_enc_ver
      FROM dm_group_messages m
      JOIN users u ON u.id = m.author_id
      LEFT JOIN attachments a ON a.id = m.attachment_id
@@ -1049,6 +1051,7 @@ async fn post_group_message_inner(
         attachments,
         reply_to,
         reactions: Vec::new(),
+        legacy_plaintext: false,
         encryption_version: enc_ver,
         e2ee_epoch,
         sender_device_id,
@@ -1099,6 +1102,9 @@ pub async fn edit_group_message(
     .await?
     .ok_or(ApiError::NotFound)?;
 
+    if existing.encryption_version != 1 || b.encryption_version != 1 {
+        return Err(ApiError::BadRequest("encrypted edits required"));
+    }
     if existing.author_id != me {
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
@@ -1182,6 +1188,7 @@ pub async fn edit_group_message(
         attachments,
         reply_to,
         reactions,
+        legacy_plaintext: false,
         encryption_version: existing.encryption_version,
         e2ee_epoch: next_epoch,
         sender_device_id: next_dev,

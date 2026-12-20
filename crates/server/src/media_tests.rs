@@ -10,7 +10,7 @@ use tower::ServiceExt;
 
 use crate::{
     media, router,
-    tests::{call, register, test_state},
+    tests::{call, register},
 };
 
 async fn send_event(
@@ -38,7 +38,7 @@ async fn send_event(
 
 #[tokio::test]
 async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
-    let mut state = test_state().await;
+    let mut state = crate::tests::legacy_guild_state().await;
     let app = router(state.clone());
     let (owner, uid) = register(&app, "regional_owner").await;
     let (outsider, _) = register(&app, "regional_other").await;
@@ -291,7 +291,7 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
 
 #[tokio::test]
 async fn core_without_web_supports_chat_before_external_voice_is_attached() {
-    let mut state = test_state().await;
+    let mut state = crate::tests::legacy_guild_state().await;
     state.config.web_dir.clear();
     state.config.media = media::Registry::external(Default::default(), "external".into());
     tokio::fs::create_dir_all(&state.config.upload_dir)

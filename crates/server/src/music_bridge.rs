@@ -185,6 +185,25 @@ impl MusicBridge {
         }
     }
 
+    // Notify a running bot immediately, including when its last link is removed.
+    // Authorization is checked against SQLite on every RPC, stream and broadcast.
+    pub async fn refresh_links(&self, db: &sqlx::SqlitePool, id: &str) {
+        let Ok(guilds) = sqlx::query_scalar::<_, String>(
+            "SELECT guild_id FROM guild_music_links WHERE bot_id=? ORDER BY guild_id",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await
+        else {
+            return;
+        };
+        if let Some(bot) = self.bots.write().await.get_mut(id) {
+            bot.info.guild_count = guilds.len();
+            let ready = json!({"type":"music_bridge.ready","bot_id":id,"bot_username":bot.info.username,"guilds":guilds});
+            let _ = bot.tx.try_send(Message::Text(ready.to_string().into()));
+        }
+    }
+
     pub async fn connected_bots_summary(&self) -> Vec<ConnectedBotInfo> {
         let mut out: Vec<ConnectedBotInfo> = self
             .bots
@@ -211,11 +230,11 @@ impl MusicBridge {
         guild_id: &str,
     ) -> ApiResult<Option<ConnectedBot>> {
         let bot_ids: Vec<(String,String)> = sqlx::query_as(
-            "SELECT u.id,u.bot_token_hash FROM guild_members gm
-             JOIN users u ON u.id = gm.user_id
-             JOIN guilds g ON g.id=gm.guild_id
+            "SELECT u.id,u.bot_token_hash FROM guilds g
+             JOIN guild_music_links l ON l.guild_id=g.id
+             JOIN users u ON u.id=l.bot_id
              LEFT JOIN guild_bot_apps a ON a.guild_id=g.id AND a.app_id='music-player'
-             WHERE gm.guild_id = ? AND u.is_bot = 1 AND u.bot_token_hash IS NOT NULL AND g.is_encrypted=0 AND COALESCE(a.enabled,1)=1
+             WHERE g.id = ? AND u.is_bot = 1 AND u.bot_token_hash IS NOT NULL AND COALESCE(a.enabled,1)=1
              ORDER BY u.username ASC",
         )
         .bind(guild_id)
@@ -247,7 +266,7 @@ impl MusicBridge {
         };
         let bot = self.resolve_bot(db, guild_id).await?.ok_or(
             ApiError::ServiceUnavailable(
-                "no music bot is connected to this server — invite a tiscord-music-bot instance first",
+                "no music bot is connected to this server — choose Link music only in Bots & Apps first",
             ),
         )?;
         let req_id = new_id();
@@ -451,7 +470,7 @@ async fn handle_bot_socket(
                             break;
                         }
                         let guilds: Vec<String> = sqlx::query_scalar(
-                            "SELECT guild_id FROM guild_members WHERE user_id = ? ORDER BY guild_id ASC",
+                            "SELECT guild_id FROM guild_music_links WHERE bot_id = ? ORDER BY guild_id ASC",
                         )
                         .bind(&bot_id)
                         .fetch_all(&s.db)

@@ -2971,7 +2971,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_panel_grant_and_revoke_require_confirmation_and_audit() {
-        let mut s = test_state().await;
+        let mut s = crate::tests::legacy_guild_state().await;
         let temp = std::env::temp_dir().join(format!("tiscord-hy-admin-{}", new_id()));
         std::fs::create_dir_all(&temp).unwrap();
         let cred = temp.join("edge1.env");

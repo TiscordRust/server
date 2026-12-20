@@ -773,10 +773,10 @@ pub async fn upload(
     let scope = scope.ok_or(ApiError::BadRequest("missing scope"))?;
     let scope_id = scope_id.ok_or(ApiError::BadRequest("missing scope_id"))?;
     let bytes = bytes.ok_or(ApiError::BadRequest("missing file"))?;
-    let mut filename = raw_filename.unwrap_or_else(|| "file".to_string());
+    let filename = raw_filename.unwrap_or_else(|| "file".to_string());
     let (db_scope, db_subscope, db_scope_id) = normalize_attachment_scope(&scope, &scope_id)?;
 
-    let mut is_e2ee_blob = filename == "blob.enc"
+    let is_e2ee_blob = filename == "blob.enc"
         && client_mime
             .as_deref()
             .unwrap_or("application/octet-stream")
@@ -809,21 +809,11 @@ pub async fn upload(
             )
             .await?;
             crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
-            if is_encrypted != 0 {
-                filename = "blob.enc".to_string();
-                is_e2ee_blob = true;
+            if is_encrypted != 0 && !is_e2ee_blob {
+                return Err(ApiError::BadRequest("encrypted attachment required"));
             }
         }
-        "dm" => {
-            if scope_id != me {
-                if crate::dm::is_blocked_either(&s, &me, &scope_id).await? {
-                    return Err(ApiError::Forbidden("cannot message this user"));
-                }
-                if !crate::dm::are_friends(&s, &me, &scope_id).await? {
-                    return Err(ApiError::Forbidden("you can only message friends"));
-                }
-            }
-        }
+        "dm" => crate::dm::require_dm_access(&s, &me, &scope_id).await?,
         "saved" => {
             if scope_id != me {
                 return Err(ApiError::Forbidden("invalid saved messages target"));
@@ -847,6 +837,9 @@ pub async fn upload(
     let id = new_id();
     let created_at = now();
 
+    if scope != "channel" && !is_e2ee_blob {
+        return Err(ApiError::BadRequest("encrypted attachment required"));
+    }
     // Zero-knowledge path for PQ-E2EE blobs: store opaque ciphertext untouched without CAS deduplication.
     if is_e2ee_blob {
         let size = bytes.len() as i64;

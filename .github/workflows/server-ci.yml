@@ -1,5 +1,8 @@
 name: Server CI
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: "45 3 * * 2"
   push:
     branches: [main, dev]
     paths: &server
@@ -10,8 +13,13 @@ on:
       - crates/crypto/**
       - scripts/version.mjs
       - .github/workflows/server-ci.yml
+      - .github/workflows/docker.yml
+      - .github/workflows/publish-image.yml
   pull_request:
     paths: *server
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -19,14 +27,37 @@ concurrency:
 
 jobs:
   server:
+    timeout-minutes: 40
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: core
+          persist-credentials: false
       - run: node scripts/version.mjs server
+      - run: node scripts/version.mjs server --tag "v$(node scripts/version.mjs server)"
+      - run: node --check apps/admin/app.js
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Check out the standalone music bot
+        uses: actions/checkout@v7
+        with:
+          repository: TiscordRust/tiscord-music-bot
+          ref: main
+          path: integration-bot
+          persist-credentials: false
+      - name: Exercise playback with the real bot and a temporary database
+        run: |
+          cargo build --locked --manifest-path ../integration-bot/Cargo.toml --target-dir "$PWD/target"
+          export TISCORD_MUSIC_BOT_BIN="$PWD/target/debug/tiscord-music-bot"
+          cargo test --locked -p tiscord-server music_bot_dj_roles_fair_queue_vote_skip_and_playlists -- --ignored

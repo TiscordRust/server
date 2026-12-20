@@ -2,13 +2,14 @@ name: Server image
 on:
   push:
     branches: [dev, main]
-    tags: ["server-v*"]
+    tags: ["server-v*", "v[0-9]*"]
     paths:
       - Cargo.toml
       - Cargo.lock
       - crates/server/**
       - apps/admin/**
       - crates/crypto/**
+      - scripts/version.mjs
       - deploy/Dockerfile
       - deploy/Dockerfile.dockerignore
       - .github/workflows/docker.yml

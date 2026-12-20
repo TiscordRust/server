@@ -787,11 +787,7 @@ async fn authorize_group_access(
                 ));
             }
             let peer = if parts[1] == me { parts[2] } else { parts[1] };
-            if peer != me && !crate::dm::are_friends(s, me, peer).await? {
-                return Err(ApiError::Forbidden(
-                    "must be friends to establish E2EE DM session",
-                ));
-            }
+            crate::dm::require_dm_access(s, me, peer).await?;
             if parts[1] == parts[2] {
                 Ok((None, vec![me.to_string()]))
             } else {
