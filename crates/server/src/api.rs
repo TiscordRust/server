@@ -3491,13 +3491,11 @@ pub async fn voice_token(
             // LiveKit source grants override can_publish. Never give one to a listener.
             can_publish_sources: if !can_speak {
                 vec![]
-            } else if backend.audio_only() {
-                vec!["microphone".into()]
             } else {
                 crate::screen::sources()
             },
             can_subscribe: Some(true),
-            can_publish_data: Some(!backend.audio_only()),
+            can_publish_data: Some(true),
             ..Default::default()
         })
         .with_ttl(std::time::Duration::from_secs(crate::media::TOKEN_TTL))
@@ -3507,10 +3505,10 @@ pub async fn voice_token(
         .record_voice_pass(&me, &c.id, now() + crate::media::TOKEN_TTL as i64)
         .await;
     Ok(Json(json!({
-        "screen_ticket": if backend.audio_only() { None } else { Some(crate::screen::ticket(&s, &room, &me, can_speak)?) },
+        "screen_transport": "livekit",
         "url": backend.public_url,
         "backend_id": backend.id,
-        "audio_only": backend.audio_only(),
+        "audio_only": false,
         "region": backend.region,
         "token": token,
         "room": room,

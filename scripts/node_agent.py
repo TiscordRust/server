@@ -21,7 +21,7 @@ DEPLOY = ROOT / "deploy"
 GUARD = Path("/etc/tiscord/maintenance-check")
 HEX = re.compile("[a-f0-9]{40}")
 
-ALLOWED_SERVICES = ("tiscord", "livekit", "caddy", "hbbr", "regional")
+ALLOWED_SERVICES = ("tiscord", "livekit", "caddy", "regional")
 ALLOWED_ENV_KEYS = frozenset({
     # Identity & Network
     "TISCORD_NODE_NAME",
@@ -38,8 +38,6 @@ ALLOWED_ENV_KEYS = frozenset({
     "LIVEKIT_HTTP_URL",
     "LIVEKIT_API_KEY",
     "LIVEKIT_API_SECRET",
-    "TISCORD_HBBR_PORT",
-    "TISCORD_HBBR_WS",
     # Auth, Push & Observability
     "TISCORD_VAPID_SUBJECT",
     "TISCORD_METRICS_TOKEN",

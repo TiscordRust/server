@@ -1,9 +1,4 @@
 services:
-  hbbr:
-    extends:
-      file: docker-compose.core.yml
-      service: hbbr
-
   livekit:
     image: livekit/livekit-server:latest
     command: --config /etc/livekit.yaml
@@ -36,8 +31,6 @@ services:
     volumes:
       - tiscord-web:/srv/web:ro
     depends_on:
-      hbbr:
-        condition: service_started
       livekit:
         condition: service_started
       web:

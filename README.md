@@ -10,7 +10,7 @@ Rust and Axum API, WebSocket events, SQLite storage, administration, LiveKit coo
 > Use the **`main` branch** for production communities. Want preview builds and bleeding-edge features? Follow the [`dev` branch guide](https://github.com/TiscordRust/docs/blob/main/DEVELOPMENT.md).
 
 1. **Prepare a Linux host** (`x86_64` or `arm64`) with root/sudo access, Bash, and `curl`. Open TCP **80, 443, 7881** and UDP **50000–50100** in your provider's firewall.
-2. **Run the one-command installer** (sets up Docker Compose, Tiscord, LiveKit, RustDesk `hbbr`, and Caddy):
+2. **Run the one-command installer** (sets up Docker Compose, Tiscord, LiveKit, and Caddy):
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/TiscordRust/server/main/install.sh | sudo TISCORD_BRANCH=main bash
@@ -31,7 +31,7 @@ Choose option 6 or set `TISCORD_ROLE=core` to install the API, administration, s
 
 ### Per-channel voice regions
 
-Open **Nodes & Voice** in the installation admin console to add LiveKit destinations, test RoomService and assign one or more regions per voice channel. Clear **Default** to restrict a channel to its selected regions. The first participant pins the room until the call ends. Regional destinations carry microphone audio only. See the [Persian setup and maintenance guide](deploy/REGIONS.fa.md).
+Open **Nodes & Voice** in the installation admin console to add LiveKit destinations, test RoomService and assign one or more regions per voice channel. Clear **Default** to restrict a channel to its selected regions. The first participant pins the room until the call ends. All four sources (microphone, camera, screen and system audio) use the selected LiveKit destination. Upgrade clients and server together for screen sharing. See the [Persian setup and maintenance guide](deploy/REGIONS.fa.md).
 
 ### Deployment Roles
 
@@ -39,7 +39,7 @@ Run `bash install.sh --plan` in a checkout to preview choices without root or ho
 
 | Choice | `TISCORD_ROLE` | Role Summary |
 |---|---|---|
-| 1. Standalone Server | `standalone` | **Default.** Independent web, API, SQLite, uploads, RustDesk `hbbr`, and LiveKit. |
+| 1. Standalone Server | `standalone` | **Default.** Independent web, API, SQLite, uploads, and LiveKit. |
 | 2. Primary Server | `primary` | Full stack marked as the authoritative primary; all traffic stays local by default. |
 | 3. Full Replica Node | `replica` | [Full database & uploads standby](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#full-replica) with fenced manual handoff. |
 | 4. Edge Node | `edge` | Dedicated HTTPS LiveKit host with optional local channel mirror; no Tiscord API or login. |
@@ -151,7 +151,6 @@ Open your HTTPS Tiscord URL on Android (**Install app**) or iOS Safari (**Share 
 | `TISCORD_JWT_SECRET` | *(required in prod)* | Long random secret (`openssl rand -hex 32`) |
 | `TISCORD_TOTP_KEY` | *(falls back to JWT secret)* | Optional dedicated secret for encrypting Superadmin TOTP 2FA seeds |
 | `TISCORD_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated reverse proxy IPs trusted to supply `X-Forwarded-For` |
-| `TISCORD_HBBR_WS` | `127.0.0.1:21119` | Loopback address of the private RustDesk `hbbr` relay |
 | `TISCORD_HBBR_PORT` | `21119` | Host loopback port for Compose `hbbr` service |
 | `LIVEKIT_URL` | `ws://localhost:7880` | Public LiveKit URL for clients (`wss://` in prod) |
 | `LIVEKIT_HTTP_URL` | derived from `LIVEKIT_URL` | Internal HTTP URL for LiveKit RoomService calls |

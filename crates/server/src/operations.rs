@@ -38,7 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/agent/{id}", post(poll))
 }
 
-const ALLOWED_RESTART_SERVICES: &[&str] = &["tiscord", "livekit", "caddy", "hbbr", "regional"];
+const ALLOWED_RESTART_SERVICES: &[&str] = &["tiscord", "livekit", "caddy", "regional"];
 
 fn action_wrap_key(config: &crate::config::Config) -> ApiResult<[u8; 32]> {
     let secret = config.totp_key.as_deref().unwrap_or(&config.jwt_secret);

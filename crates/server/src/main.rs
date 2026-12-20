@@ -567,8 +567,7 @@ pub fn router(state: AppState) -> Router {
         .route("/remote/request", post(remote::request))
         .route("/remote/{id}/respond", post(remote::respond))
         .route("/remote/{id}/token", post(remote::token))
-        .route("/remote/{id}/end", post(remote::end))
-        .route("/screen/renew", post(screen::renew));
+        .route("/remote/{id}/end", post(remote::end));
 
     let public = Router::new()
         .merge(hub_api)
@@ -577,7 +576,6 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/ws", get(api::ws))
-        .route("/ws/screen", get(screen::upgrade))
         .layer(cors);
     let public = if state.config.web_dir.is_empty() {
         // Keep invite and message links on the API origin usable in browsers.
