@@ -29,6 +29,10 @@ Rust and Axum API, WebSocket events, SQLite storage, administration, LiveKit coo
 
 Choose option 6 or set `TISCORD_ROLE=core` to install the API, administration, storage and screen relay independently. The [split deployment guide](deploy/CORE.md) covers separate web and voice hosts, mixed layouts, maintenance, migration and rollback. Existing standalone installations keep their current topology.
 
+### Per-channel voice regions
+
+Open **Nodes & Voice** in the installation admin console to add LiveKit destinations, test RoomService and assign one or more regions per voice channel. Clear **Default** to restrict a channel to its selected regions. The first participant pins the room until the call ends. Regional destinations carry microphone audio only. See the [Persian setup and maintenance guide](deploy/REGIONS.fa.md).
+
 ### Deployment Roles
 
 Run `bash install.sh --plan` in a checkout to preview choices without root or host changes. Check a server's saved role with `sudo tiscord node`.

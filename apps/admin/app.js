@@ -372,9 +372,9 @@ function inventory() {
     const cap = b.capacity ? count + " / " + b.capacity : String(count);
     return [
       el("code", b.id),
-      b.region || "Local",
+      [b.country, b.region || "Local"].filter(Boolean).join(" · "),
       cap,
-      pill(b.status, b.status === "active" ? "ok" : "warn"),
+      pill(b.status === "Active" && !b.healthy ? "Offline / checking" : b.status, b.healthy && b.status === "Active" ? "ok" : "warn"),
     ];
   }));
 }
@@ -986,6 +986,55 @@ function roles() {
 }
 
 // ---------- 6. NODES & VOICE ----------
+function voiceNodeEditor(parent, node) {
+  const panel = fold(parent, node ? [node.country, node.region, node.id].join(" · ") : "Add a LiveKit region");
+  const path = "voice/nodes/";
+  if (node) {
+    const stamp = time => time > 1 ? new Date(time * 1000).toLocaleString() : "Pending";
+    const status = el("p", "RoomService: " + (node.healthy ? "Connected" : "Unavailable") + " · Last check: " + stamp(node.checked) + " · Last signed webhook: " + stamp(node.last_webhook));
+    panel.append(status);
+    action(panel, "Check connection", async () => {
+      const result = await api(path + enc(node.id) + "/check", "POST", {});
+      status.textContent = (result.connected ? "RoomService connected" : "Check DNS, HTTPS certificate and credentials") +
+        " · Last signed webhook: " + stamp(result.last_webhook);
+    });
+  }
+  const form = el("form");
+  const grid = el("div", null, "fields");
+  const id = field(grid, "Node ID", "id", node?.id, { placeholder:"de-fra", pattern:"[A-Za-z0-9_\\-]{1,64}", readOnly:!!node });
+  field(grid, "Country code", "country", node?.country, { placeholder:"DE", pattern:"[a-zA-Z]{2}", maxLength:2 });
+  field(grid, "Region name", "region", node?.region, { placeholder:"Frankfurt", maxLength:64 });
+  field(grid, "Room capacity", "max_rooms", node?.max_rooms ?? 50, { type:"number", min:1, max:4294967295 });
+  field(grid, "Public WebSocket origin", "public_url", node?.public_url, { type:"url", placeholder:"wss://voice.example.org" });
+  field(grid, "RoomService origin", "control_url", node?.control_url, { type:"url", placeholder:"https://voice.example.org" });
+  const credential = { required:!node, type:"password", autocomplete:"new-password", placeholder:node ? "Blank to keep existing pair" : "" };
+  field(grid, "LiveKit API key", "key", "", credential);
+  field(grid, "LiveKit API secret", "secret", "", { ...credential, minLength:32 });
+  choices(grid, "Accept calls", "status", [["active","Active"],["draining","Drain existing calls"],["disabled","Disabled"]], node?.status ?? "active");
+  form.append(grid, el("button", node ? "Save region" : "Add region"));
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!node && data.backends.some(b => b.id === id.value)) {
+      notice("This ID already exists. Edit the existing node instead.", true);
+      return;
+    }
+    const values = Object.fromEntries(new FormData(form));
+    delete values.id;
+    values.max_rooms = Number(values.max_rooms);
+    run(async () => {
+      await api(path + enc(id.value), "PUT", values);
+      form.reset();
+      await refresh();
+      notice("Region saved. Verify the connection and enable it for a channel below.");
+    });
+  };
+  panel.append(form);
+  if (node) action(panel, "Delete region " + node.id, async () => {
+    await api(path + enc(node.id), "DELETE");
+    await refresh();
+  }, true);
+}
+
 async function nodes() {
   const isOwner = data.me?.role === "owner";
   const canRoute = isOwner || data.me?.role === "operator";
@@ -1026,6 +1075,13 @@ async function nodes() {
   }
   inventory();
 
+  if (isOwner) {
+    const manager = card("LiveKit regions", "One key pair per node. Set the webhook to the API host at /api/livekit/webhook. Drain calls before rotating credentials. Checks run every 15 seconds.");
+    const { nodes: saved } = await api("voice/nodes");
+    if (!manager.isConnected) return;
+    voiceNodeEditor(manager, null);
+    for (const n of saved.sort((a,b) => a.country.localeCompare(b.country) || a.id.localeCompare(b.id))) voiceNodeEditor(manager, n);
+  }
   const previewCard = card("Route preview · Where does the next call go?", "Inspect active room placement separately from where the next call will route.");
   if (data.voice_channels?.length) {
     const picker = choices(previewCard, "Voice channel", "channel", data.voice_channels.map(([id, g, n]) => [id, g + " / " + n]), data.voice_channels[0][0]);
@@ -1053,16 +1109,26 @@ async function nodes() {
     previewCard.append(el("p", "No voice channels exist yet."));
   }
 
-  const routes = card("Voice routing", data.routes.length ? "The primary remains available. Regional rooms allow microphones only." : "No channels have regional destinations in the media registry.");
+  const routes = card("Voice routing", data.routes.length ? "Choose one destination to fix the region or several to let the first participant decide. Changes take effect after the call ends. Regional rooms support microphones only." : "No channels have regional destinations in the media registry.");
   for (const route of data.routes) {
     if (!canRoute) {
-      row(routes, route.guild + " / " + route.name, "Candidates: " + route.candidates.join(", "), pill(route.allowed.length ? route.allowed.join(", ") : "Primary only"));
+      row(routes, route.guild + " / " + route.name, "Candidates: " + route.candidates.join(", "), pill([...(route.allow_default ? ["Default"] : []), ...route.allowed].join(", ")));
       continue;
     }
-    const { form, submit } = editor(routes, "channels/" + enc(route.id) + "/regions", v => ({ voice_backends: v.getAll("backend") }), "Save routing");
+    const { form, submit } = editor(routes, "channels/" + enc(route.id) + "/regions", v => ({ voice_backends: v.getAll("backend"), allow_default: v.has("allow_default") }), "Save routing");
     form.append(el("h3", route.guild + " / " + route.name));
     const list = el("div", null, "controls-strip");
-    for (const id of route.candidates) check(list, id, "backend", route.allowed.includes(id), id);
+    const defaultChoice = check(list, "Default", "allow_default", route.allow_default);
+    defaultChoice.onclick = () => {
+      if (!isOwner && data.me.allowed_hosts?.length) {
+        notice("Only an unrestricted operator can change the default route.", true);
+        return false;
+      }
+    };
+    for (const id of route.candidates) {
+      const b = data.backends.find(item => item.id === id);
+      check(list, [b?.country, b?.region, id].filter(Boolean).join(" · "), "backend", route.allowed.includes(id), id);
+    }
     form.append(list);
     if (route.allowed.some(id => !route.candidates.includes(id))) form.append(el("p", "Saving will remove destinations missing from the registry."));
     form.append(submit);

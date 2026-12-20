@@ -1518,7 +1518,7 @@ pub async fn moderate_voice(
             crate::api::broadcast_voice_state(&s, &guild, &vs, true).await;
             if sm || sd {
                 let (backend, room) = crate::media::current(&s, &vs.channel_id).await?;
-                crate::livekit::mute_participant_audio(backend, &room, &target, true).await;
+                crate::livekit::mute_participant_audio(&backend, &room, &target, true).await;
             }
         }
         s.hub

@@ -157,7 +157,7 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let requests = (0..12).map(|_| call(&app, "POST", &endpoint, Some(&owner), body.clone()));
     let replies = futures_util::future::join_all(requests).await;
     let room = replies[0].1["room"].as_str().unwrap();
-    let edge = state.config.media.backend("test").unwrap();
+    let edge = &state.config.media.backend("test").unwrap();
     for (status, reply) in &replies {
         assert_eq!(*status, StatusCode::OK);
         assert_eq!(reply["room"], room);

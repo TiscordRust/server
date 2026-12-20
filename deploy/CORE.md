@@ -59,7 +59,7 @@ sudo docker compose restart tiscord
 
 Use **Check active voice server** to verify the configured RoomService. Check the trusted certificate, DNS, control endpoint and credentials if it fails. Start a call from two networks, speak both ways and check again for a new signed webhook. The edge must deliver events to https://api.example.org/api/livekit/webhook. The timestamp resets on API restart.
 
-The encrypted panel values take precedence as a set. For environment-only deployment, clear all four panel overrides, set all four values in the API .env and recreate only tiscord with docker compose up -d --force-recreate --no-deps tiscord. Partial configuration disables the default destination. Protect the API JWT and TOTP keys when backing up the database. Never put media credentials on the web host. Additional microphone regions still use the [registry](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#backend-registry).
+The encrypted panel values take precedence as a set. For environment-only deployment, clear all four panel overrides, set all four values in the API .env and recreate only tiscord with docker compose up -d --force-recreate --no-deps tiscord. Partial configuration disables the default destination. Protect the API JWT and TOTP keys when backing up the database. Never put media credentials on the web host. Manage additional microphone destinations in Nodes & Voice or keep using the [file registry](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#backend-registry). Use unique IDs, endpoints and credentials across both sources.
 
 ## Existing TLS installations
 

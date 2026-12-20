@@ -343,7 +343,7 @@ pub fn find_spec(key: &str) -> Option<&'static SettingSpec> {
     SPECS.iter().find(|s| s.key == key)
 }
 
-fn wrap_secret(config: &crate::config::Config) -> &str {
+pub(crate) fn wrap_secret(config: &crate::config::Config) -> &str {
     config.totp_key.as_deref().unwrap_or(&config.jwt_secret)
 }
 
@@ -356,7 +356,7 @@ fn derive_key(secret: &str) -> Result<[u8; 32], &'static str> {
     .map_err(|_| "failed to derive runtime config key")
 }
 
-fn seal(secret: &str, key_name: &str, plaintext: &str) -> ApiResult<(String, String)> {
+pub(crate) fn seal(secret: &str, key_name: &str, plaintext: &str) -> ApiResult<(String, String)> {
     let key = derive_key(secret).map_err(|e| ApiError::Internal(e.to_string()))?;
     let nonce = random_bytes::<12>().map_err(|_| ApiError::Internal("rng failed".into()))?;
     let ct = aes256gcm_encrypt(&key, &nonce, key_name.as_bytes(), plaintext.as_bytes())
@@ -364,7 +364,7 @@ fn seal(secret: &str, key_name: &str, plaintext: &str) -> ApiResult<(String, Str
     Ok((b64u_encode(&ct), b64u_encode(&nonce)))
 }
 
-fn open(secret: &str, key_name: &str, ct_b64: &str, nonce_b64: &str) -> Option<String> {
+pub(crate) fn open(secret: &str, key_name: &str, ct_b64: &str, nonce_b64: &str) -> Option<String> {
     let key = derive_key(secret).ok()?;
     let ct = b64u_decode(ct_b64).ok()?;
     let nonce_vec = b64u_decode(nonce_b64).ok()?;
