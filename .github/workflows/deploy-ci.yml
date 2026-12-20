@@ -29,6 +29,10 @@ jobs:
       - working-directory: deploy
         run: |
           docker compose --env-file .env.example --profile tls config --quiet
+          export TISCORD_JWT_SECRET=test-only
+          test "$(docker compose -f docker-compose.core.yml --profile tls config --services | sort)" = $'caddy\nhbbr\ntiscord'
+          docker compose -f docker-compose.core.yml -f docker-compose.with-web.yml --profile tls config --quiet
+          LIVEKIT_DOMAIN=lk.example.org LIVEKIT_API_KEY=test LIVEKIT_API_SECRET=test docker compose -f docker-compose.core.yml -f docker-compose.with-voice.yml --profile tls config --quiet
           COMPOSE_FILE=docker-compose.yml:docker-compose.media.yml docker compose --env-file .env.example --profile tls config --quiet
           LIVEKIT_DOMAIN=lk.example.com COMPOSE_FILE=docker-compose.edge.yml bash -c '
             test "$(docker compose --profile tls config --services | sort)" = $'\''caddy\nlivekit'\''

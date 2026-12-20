@@ -224,7 +224,7 @@ async fn security_headers(
 
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(&state.config);
-    let web = ServeDir::new(state.config.web_dir.clone());
+
     // Log method + path only so query strings (e.g. legacy /ws?token=...) never hit logs.
     let trace = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
@@ -578,8 +578,32 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/ws", get(api::ws))
         .route("/ws/screen", get(screen::upgrade))
-        .fallback_service(web)
         .layer(cors);
+    let public = if state.config.web_dir.is_empty() {
+        // Keep invite and message links on the API origin usable in browsers.
+        if let Ok(origin) = std::env::var("TISCORD_WEB_ORIGIN")
+            && media::valid_origin(&origin, "https")
+            && !state
+                .config
+                .key_origins
+                .contains(&origin.trim_end_matches('/').to_lowercase())
+        {
+            public.route(
+                "/",
+                get(move |uri: axum::http::Uri| async move {
+                    let suffix = uri.path_and_query().map_or("/", |v| v.as_str());
+                    axum::response::Redirect::temporary(&format!(
+                        "{}{suffix}",
+                        origin.trim_end_matches('/')
+                    ))
+                }),
+            )
+        } else {
+            public
+        }
+    } else {
+        public.fallback_service(ServeDir::new(state.config.web_dir.clone()))
+    };
     // Admin console, Hub delegation, Host Agent, and Prometheus /metrics are non-browser/internal:
     // never attach CORS to them.
     Router::new()
@@ -621,9 +645,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let mut config = config::Config::from_env();
-    if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
-        config.media.load(std::path::Path::new(&path))?;
-    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.as_slice() == ["replica-version"] {
         println!("tiscord-replica-v1");
@@ -646,6 +667,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if code {
             println!("{}", admin::issue_code(&db).await?);
         } else {
+            media::configure(&db, &mut config).await?;
             println!("{}", peers::command(&db, &config.media, &args[1..]).await?);
         }
         return Ok(());
@@ -654,6 +676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("TISCORD_JWT_SECRET is not set; using an insecure development secret");
     }
     let db = connect(&config.database_url).await?;
+    media::configure(&db, &mut config).await?;
     tokio::fs::create_dir_all(&config.upload_dir).await?;
     node_info::init_node_info(&db, &config).await?;
     let authority = match std::env::var_os("TISCORD_PEER_KEY_FILE") {

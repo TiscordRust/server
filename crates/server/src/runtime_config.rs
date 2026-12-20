@@ -129,7 +129,7 @@ pub const SPECS: &[SettingSpec] = &[
         key: "LIVEKIT_URL",
         category: "voice",
         label: "LiveKit Public URL",
-        description: "Public WebSocket URL clients connect to (use wss:// in production behind TLS). Export to .env + restart.",
+        description: "Public wss:// origin. In external mode save all four LiveKit settings here and restart the API. Local deployments require .env + restart.",
         kind: "text",
         is_secret: false,
         live: false,
@@ -139,7 +139,7 @@ pub const SPECS: &[SettingSpec] = &[
         key: "LIVEKIT_HTTP_URL",
         category: "voice",
         label: "LiveKit Internal HTTP URL",
-        description: "Internal HTTP endpoint used by tiscord-server for RoomService calls. Export to .env + restart.",
+        description: "RoomService origin. External mode requires https:// and a trusted certificate.",
         kind: "text",
         is_secret: false,
         live: false,
@@ -149,7 +149,7 @@ pub const SPECS: &[SettingSpec] = &[
         key: "LIVEKIT_API_KEY",
         category: "voice",
         label: "LiveKit API Key",
-        description: "Must match deploy/livekit.yaml. Export to .env + restart.",
+        description: "Key issued by the selected LiveKit host.",
         kind: "text",
         is_secret: false,
         live: false,
@@ -159,7 +159,7 @@ pub const SPECS: &[SettingSpec] = &[
         key: "LIVEKIT_API_SECRET",
         category: "voice",
         label: "LiveKit API Secret",
-        description: "Must match deploy/livekit.yaml. Stored encrypted; export to .env + restart.",
+        description: "Matching secret, stored encrypted. External mode requires at least 32 characters.",
         kind: "secret",
         is_secret: true,
         live: false,
@@ -543,6 +543,7 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
     let overrides = load_overrides(&s.db, &s.config).await?;
     let mut items = Vec::with_capacity(SPECS.len());
     let mut panel_count = 0usize;
+    let external = crate::config::media_mode() == "external";
     let mut restart_pending = Vec::new();
 
     for spec in SPECS {
@@ -569,7 +570,8 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
             .filter(|v| !v.is_empty());
         let is_set = eff.is_some();
 
-        let safe_value = if spec.is_secret {
+        let external_key = external && crate::media::EXTERNAL_KEYS.contains(&spec.key);
+        let safe_value = if spec.is_secret || (external_key && !is_set) {
             String::new()
         } else if let Some(v) = eff.as_deref() {
             v.to_string()
@@ -596,7 +598,7 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
             "kind": spec.kind,
             "is_secret": spec.is_secret,
             "live": spec.live,
-            "default": if spec.is_secret { "" } else { spec.default_val },
+            "default": if spec.is_secret || external_key { "" } else { spec.default_val },
             "value": safe_value,
             "is_set": is_set,
             "source": source,
@@ -609,6 +611,7 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
 
     Ok(json!({
         "settings": items,
+        "external_voice_keys": if external { &crate::media::EXTERNAL_KEYS[..] } else { &[] },
         "panel_override_count": panel_count,
         "restart_pending_keys": restart_pending,
         "encryption": if s.config.totp_key.is_some() { "TISCORD_TOTP_KEY (AES-256-GCM)" } else { "TISCORD_JWT_SECRET (AES-256-GCM)" },
@@ -624,6 +627,26 @@ pub async fn upsert_values(
         return Err(ApiError::BadRequest("no settings provided"));
     }
     let secret = wrap_secret(&s.config);
+    if crate::config::media_mode() == "external"
+        && crate::media::EXTERNAL_KEYS
+            .iter()
+            .any(|key| values.contains_key(*key))
+    {
+        let fields = crate::media::EXTERNAL_KEYS.map(|key| {
+            values
+                .get(key)
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default()
+        });
+        if !crate::media::Registry::external(fields, String::new())
+            .default
+            .is_active()
+        {
+            return Err(ApiError::BadRequest(
+                "Save all four LiveKit settings together. Use wss://, https://, a non-development key and a secret of at least 32 characters.",
+            ));
+        }
+    }
     let mut updated_keys = Vec::new();
     let mut audit_changes = serde_json::Map::new();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;

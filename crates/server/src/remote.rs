@@ -131,6 +131,7 @@ pub async fn request(
     AuthUser(me): AuthUser,
     Json(body): Json<RequestBody>,
 ) -> ApiResult<Json<Value>> {
+    state.config.media.require_default()?;
     if body.host_id == me {
         return Err(ApiError::BadRequest("cannot remote into yourself"));
     }
@@ -273,6 +274,7 @@ pub async fn token(
     AuthUser(me): AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<TokenResponse>> {
+    state.config.media.require_default()?;
     let s = load(&state, &id).await?;
     if s.status != "active" {
         return Err(ApiError::Conflict("session is not active"));

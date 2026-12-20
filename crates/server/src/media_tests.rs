@@ -283,3 +283,95 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     assert_eq!(media::current(&state, cid).await.unwrap().1, next);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn core_without_web_supports_chat_before_external_voice_is_attached() {
+    let mut state = test_state().await;
+    state.config.web_dir.clear();
+    state.config.media = media::Registry::external(Default::default(), "external".into());
+    tokio::fs::create_dir_all(&state.config.upload_dir)
+        .await
+        .unwrap();
+    let app = router(state.clone());
+    assert_eq!(
+        call(&app, "GET", "/readyz", None, Value::Null).await.0,
+        StatusCode::OK
+    );
+    let response = app
+        .clone()
+        .oneshot(Request::get("/admin/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (owner, uid) = register(&app, "core_owner").await;
+    crate::tests::reserve_primary(&state).await;
+    let (_, guild) = call(
+        &app,
+        "POST",
+        "/api/guilds",
+        Some(&owner),
+        json!({"name":"Media"}),
+    )
+    .await;
+    let gid = guild["id"].as_str().unwrap();
+    let path = format!("/api/guilds/{gid}/channels");
+    let (_, channels) = call(&app, "GET", &path, Some(&owner), Value::Null).await;
+    let cid = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "voice")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    let endpoint = format!("/api/channels/{cid}/voice-token");
+    assert_eq!(
+        call(&app, "POST", &endpoint, Some(&owner), json!({}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call(&app, "GET", "/api/me", Some(&owner), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let panel = crate::tests::admin_login(&app, "core_owner").await;
+    let secret = "s".repeat(40);
+    let values = json!({"values": {
+        "LIVEKIT_API_KEY":"external01", "LIVEKIT_API_SECRET":secret,
+        "LIVEKIT_URL":"wss://voice.example.org", "LIVEKIT_HTTP_URL":"https://voice.example.org"
+    }});
+    let (status, result) = call(&app, "PUT", "/api/admin/config", Some(&panel), values).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(!result.to_string().contains(&secret));
+    media::configure_external(&state.db, &mut state.config)
+        .await
+        .unwrap();
+    let app = router(state.clone());
+    let (status, result) = call(&app, "POST", &endpoint, Some(&owner), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["url"], "wss://voice.example.org");
+    assert!(!result.to_string().contains(&secret));
+    assert!(
+        send_event(
+            &app,
+            &state.config.media.default,
+            "participant_joined",
+            result["room"].as_str().unwrap(),
+            &uid
+        )
+        .await
+        .is_success()
+    );
+    assert!(
+        state
+            .config
+            .media
+            .last_default_webhook
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    );
+}

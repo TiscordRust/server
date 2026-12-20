@@ -1,0 +1,22 @@
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    network_mode: host   # WebRTC needs the UDP/TCP port range reachable; host networking is simplest
+    labels:
+      # Recreate LiveKit when the installer's bind-mounted webhook config changes port.
+      org.tiscord.webhook-port: "${TISCORD_PORT:-8080}"
+    volumes:
+      - ./livekit.generated.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  tiscord:
+    environment:
+      TISCORD_MEDIA_MODE: local
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set a matching LiveKit key}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set a matching LiveKit secret}
+  caddy:
+    environment:
+      LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN:?set local voice hostname}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro

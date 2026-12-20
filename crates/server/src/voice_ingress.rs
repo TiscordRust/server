@@ -68,6 +68,11 @@ pub async fn handle_livekit_webhook(
 
     if backend.id != crate::media::DEFAULT {
         backend.require_trusted(&mut *s.db.acquire().await?).await?;
+    } else {
+        s.config
+            .media
+            .last_default_webhook
+            .store(crate::now(), std::sync::atomic::Ordering::Relaxed);
     }
     let room_name = event
         .room

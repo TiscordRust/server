@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/events", get(search_events))
         .route("/api/admin/system", get(get_system_info))
         .route("/api/admin/config", get(list_runtime_config).put(update_runtime_config))
+        .route("/api/admin/voice/check", post(check_voice))
         .route("/api/admin/config/env-export", post(export_runtime_env))
         .route("/api/admin/config/{key}", axum::routing::delete(reset_runtime_config))
         .route("/api/admin/music", get(music_overview))
@@ -2300,6 +2301,28 @@ async fn get_alerts(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<V
 
 async fn get_system_info(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
     Ok(Json(crate::runtime_config::system_diagnostics(&s).await?))
+}
+
+async fn check_voice(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    // Probe only the active configuration. Never accept a URL from this request.
+    let registry = &s.config.media;
+    let control = match crate::livekit::client_for(&registry.default) {
+        None => "unconfigured",
+        Some(client) => {
+            if client.list_rooms(Vec::new()).await.is_ok() {
+                "connected"
+            } else {
+                "failed"
+            }
+        }
+    };
+    Ok(Json(json!({
+        "control": control,
+        "last_webhook": registry.last_default_webhook.load(std::sync::atomic::Ordering::Relaxed),
+    })))
 }
 
 async fn list_runtime_config(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {

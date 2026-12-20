@@ -1319,6 +1319,7 @@ pub async fn group_call_token(
     AuthUser(me): AuthUser,
     Path(group_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    s.config.media.require_default()?;
     if !is_group_member(&s, &group_id, &me).await? {
         return Err(ApiError::Forbidden("not a member of this group"));
     }

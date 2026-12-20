@@ -25,6 +25,10 @@ Rust and Axum API, WebSocket events, SQLite storage, administration, LiveKit coo
 > - Port 443 already in use? See [alternate HTTPS and media ports](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#shared-test-hosts).
 > - Unattended installs never print the owner password to logs — run `sudo tiscord info` privately to retrieve it.
 
+### Independent web and LiveKit
+
+Choose option 6 or set `TISCORD_ROLE=core` to install the API, administration, storage and screen relay independently. The [split deployment guide](deploy/CORE.md) covers separate web and voice hosts, mixed layouts, maintenance, migration and rollback. Existing standalone installations keep their current topology.
+
 ### Deployment Roles
 
 Run `bash install.sh --plan` in a checkout to preview choices without root or host changes. Check a server's saved role with `sudo tiscord node`.

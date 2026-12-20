@@ -1424,6 +1424,7 @@ pub async fn whisper_start(
     Path(guild): Path<String>,
     Json(b): Json<WhisperStartBody>,
 ) -> ApiResult<Json<Value>> {
+    s.config.media.require_default()?;
     if sqlx::query_scalar::<_, bool>("SELECT is_encrypted FROM guilds WHERE id = ?")
         .bind(&guild)
         .fetch_one(&s.db)

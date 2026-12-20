@@ -1,0 +1,80 @@
+services:
+  hbbr:
+    image: rustdesk/rustdesk-server:1.1.14
+    command: hbbr
+    ports:
+      - "127.0.0.1:${TISCORD_HBBR_PORT:-21119}:21119"
+    restart: unless-stopped
+
+  tiscord:
+    image: ${TISCORD_IMAGE:-ghcr.io/tiscordrust/server:main}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    environment:
+      TISCORD_ROLE: ${TISCORD_ROLE:-core}
+      TISCORD_HBBR_WS: "127.0.0.1:${TISCORD_HBBR_PORT:-21119}"
+      TISCORD_BIND: "${TISCORD_BIND:-127.0.0.1:${TISCORD_PORT:-8080}}"
+      TISCORD_WEB_DIR: ""
+      TISCORD_WEB_ORIGIN: ${TISCORD_WEB_ORIGIN:-}
+      TISCORD_MEDIA_MODE: external
+      DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc
+      TISCORD_UPLOAD_DIR: /data/uploads
+      TISCORD_JWT_SECRET: ${TISCORD_JWT_SECRET:?set a long random secret}
+      TISCORD_TOTP_KEY: ${TISCORD_TOTP_KEY:-}
+      TISCORD_TRUSTED_PROXIES: ${TISCORD_TRUSTED_PROXIES:-}
+      TISCORD_CORS_ORIGINS: ${TISCORD_CORS_ORIGINS:-}
+      # URL browsers/clients use to reach LiveKit (use wss:// behind TLS)
+      LIVEKIT_URL: "${LIVEKIT_URL:-}"
+      LIVEKIT_HTTP_URL: "${LIVEKIT_HTTP_URL:-}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:-}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:-}"
+      TISCORD_PUBLIC_URL: ${TISCORD_PUBLIC_URL:-}
+      TISCORD_VAPID_SUBJECT: ${TISCORD_VAPID_SUBJECT:-}
+      TISCORD_DOMAIN: ${TISCORD_DOMAIN:-}
+      TISCORD_NODE_NAME: ${TISCORD_NODE_NAME:-}
+      TISCORD_NODE_REGION: ${TISCORD_NODE_REGION:-}
+      TISCORD_NODE_COUNTRY: ${TISCORD_NODE_COUNTRY:-}
+      TISCORD_SEED_DEFAULT_GUILD: ${TISCORD_SEED_DEFAULT_GUILD:-true}
+      TISCORD_ADMIN_USER: ${TISCORD_ADMIN_USER:-}
+      TISCORD_ADMIN_PASS: ${TISCORD_ADMIN_PASS:-}
+      TISCORD_INSTANCE_OWNER: ${TISCORD_INSTANCE_OWNER:-}
+      TISCORD_PRIMARY_GUILD: ${TISCORD_PRIMARY_GUILD:-}
+      TISCORD_METRICS_TOKEN: ${TISCORD_METRICS_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      TISCORD_OIDC_PROVIDERS: ${TISCORD_OIDC_PROVIDERS:-}
+      LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN:-}
+    volumes:
+      - tiscord-data:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      hbbr:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${TISCORD_PORT:-8080} && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    network_mode: host
+    environment:
+      TISCORD_DOMAIN: ${TISCORD_DOMAIN:-chat.example.com}
+      TISCORD_PORT: "${TISCORD_PORT:-8080}"
+    volumes:
+      - ./Caddyfile.core:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [tiscord]
+    restart: unless-stopped
+
+volumes:
+  tiscord-data:
+  caddy-data:
+  caddy-config:
