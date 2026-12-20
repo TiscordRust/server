@@ -886,6 +886,162 @@ mod tests {
         }
     }
 
+    // Keep pre-upgrade feature tests (FTS, bots, webhooks, hybrid, etc.) on
+    // isolated legacy rows. Production has no switch for constructing these.
+    pub(super) async fn legacy_guild_state() -> AppState {
+        let s = test_state().await;
+        sqlx::query("DROP TRIGGER require_guild_encryption")
+            .execute(&s.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fixture_plain AFTER INSERT ON guilds BEGIN
+          UPDATE guilds SET is_encrypted=0,e2ee_suite=NULL WHERE id=NEW.id;
+          END",
+        )
+        .execute(&s.db)
+        .await
+        .unwrap();
+        s
+    }
+
+    // Seed a sender already enrolled in an epoch. Exercise real envelope signing,
+    // message authorization and attachment ownership independently of onboarding.
+    async fn encrypted_fixture(
+        s: &AppState,
+        user: &str,
+        group: &str,
+    ) -> impl Fn(u64) -> Value + use<> {
+        use tiscord_crypto::{
+            ed25519_sign, encrypt_group_message, generate_identity_keypair, random_bytes,
+        };
+        let key = generate_identity_keypair().unwrap();
+        let secret = random_bytes::<32>().unwrap();
+        let device = new_id();
+        let user = user.to_owned();
+        let group = group.to_owned();
+        sqlx::query("INSERT INTO user_devices(id,user_id,sign_pubkey,xwing_pubkey,identity_sig,created_at,last_seen_at) VALUES(?,?,?,'fixture','fixture',0,0)")
+          .bind(&device).bind(&user).bind(&key.public_b64).execute(&s.db).await.unwrap();
+        sqlx::query("INSERT INTO e2ee_groups(group_id,scope,epoch,created_at,updated_at,checked_revision) SELECT ?,'dm',1,0,0,revision FROM e2ee_policy")
+          .bind(&group).execute(&s.db).await.unwrap();
+        sqlx::query("INSERT INTO e2ee_commits(id,group_id,epoch,committer_user_id,committer_device_id,roster_json,roster_hash,wraps_hash,signature,created_at) VALUES(?1,?1,1,?2,?3,'[]','','','',0)")
+          .bind(&group).bind(&user).bind(&device).execute(&s.db).await.unwrap();
+        sqlx::query("INSERT INTO e2ee_wraps(commit_id,group_id,epoch,target_device_id,xwing_ct,wrapped_secret) VALUES(?1,?1,1,?2,'','')")
+            .bind(&group)
+            .bind(&device)
+            .execute(&s.db)
+            .await
+            .unwrap();
+        move |counter| {
+            let env = encrypt_group_message(
+                &secret,
+                &group,
+                1,
+                &device,
+                counter,
+                br#"{"v":1,"text":"fixture"}"#,
+            )
+            .unwrap();
+            let bytes = json!([
+                "tiscord-message-v1",
+                group,
+                user,
+                env.e,
+                env.d,
+                env.c,
+                env.salt,
+                env.n,
+                env.ct
+            ])
+            .to_string();
+            let mut out = json!(env);
+            out["sig"] = json!(ed25519_sign(&key.secret_b64, bytes.as_bytes()).unwrap());
+            json!({"content":out.to_string(),"encryption_version":1,"e2ee_epoch":1,"sender_device_id":device})
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_pre_encryption_history() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        for m in migrations.iter().filter(|m| m.version < 45) {
+            sqlx::raw_sql(m.sql.clone()).execute(&db).await.unwrap();
+        }
+        sqlx::raw_sql("
+        INSERT INTO users(id,username,password_hash,created_at) VALUES('u','user','secret',0);
+        INSERT INTO guilds(id,name,owner_id,invite_code,created_at) VALUES('g','G','u','private',0);
+        INSERT INTO channels(id,guild_id,name,kind,created_at) VALUES('c','g','test','text',0);
+        INSERT INTO messages(id,channel_id,author_id,content,created_at) VALUES('m','c','u','history',0);
+        INSERT INTO threads(id,guild_id,channel_id,parent_message_id,name,created_by,created_at) VALUES('t','g','c','m','topic','u',0);
+        INSERT INTO thread_messages(id,thread_id,author_id,content,created_at) VALUES('r','t','u','history',0);
+        INSERT INTO dm_groups(id,name,owner_id,created_at) VALUES('d','G','u',0);
+        INSERT INTO dm_group_messages(id,group_id,author_id,content,created_at) VALUES('b','d','u','history',0);
+        INSERT INTO dm_messages(id,sender_id,recipient_id,content,created_at) VALUES('s','u','u','note',0);
+        ").execute(&db).await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0045_required_encryption.sql"))
+            .execute(&db)
+            .await
+            .unwrap();
+        for query in [
+            "SELECT content,legacy_plaintext FROM messages",
+            "SELECT content,legacy_plaintext FROM thread_messages",
+            "SELECT content,legacy_plaintext FROM dm_group_messages",
+        ] {
+            let row: (String, bool) = sqlx::query_as(query).fetch_one(&db).await.unwrap();
+            assert_eq!(row, ("history".into(), true));
+        }
+        let row:(String,String,bool)=sqlx::query_as("SELECT m.content,g.e2ee_suite,g.is_encrypted AND d.is_encrypted FROM dm_messages m,guilds g,dm_groups d").fetch_one(&db).await.unwrap();
+        assert_eq!(
+            row,
+            ("note".into(), tiscord_crypto::CIPHERSUITE_ID.into(), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn required_even_when_old_client_opts_out() {
+        let s = test_state().await;
+        let app = router(s.clone());
+        let (token, _) = register(&app, "required_user").await;
+        reserve_primary(&s).await;
+        let (status, g) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&token),
+            json!({"name":"Required","is_encrypted":false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{g}");
+        assert_eq!(g["is_encrypted"], true);
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='text' LIMIT 1")
+                .bind(g["id"].as_str().unwrap())
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
+        for path in [
+            "/api/saved-messages".to_string(),
+            format!("/api/channels/{id}/messages"),
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    &path,
+                    Some(&token),
+                    json!({"content":"plaintext"})
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
     // Exercise ordinary guild management with a separate Hub on the installation.
     pub(super) async fn reserve_primary(s: &AppState) {
         sqlx::query(
@@ -1417,7 +1573,7 @@ mod tests {
 
     #[tokio::test]
     async fn guild_text_voice_flow() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state);
         let (ta, _) = register(&app, "alice").await;
         let (tb, _) = register(&app, "bob").await;
@@ -1564,6 +1720,32 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Retrying the same request cannot consent for the other person.
+        for _ in 0..2 {
+            let (st, request) = call(
+                &app,
+                "PUT",
+                &format!("/api/friends/{idb}/close"),
+                Some(&ta),
+                json!({"close":true}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(request["mutual"], false);
+        }
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/friends/{ida}/close"),
+            Some(&tb),
+            json!({"close":false}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, list) = call(&app, "GET", "/api/friends", Some(&ta), Value::Null).await;
+        assert_eq!(list["friends"][0]["close"], false);
+        assert_eq!(list["friends"][0]["close_back"], false);
 
         // one-sided close is still not enough
         call(
@@ -1794,7 +1976,7 @@ mod tests {
 
     #[tokio::test]
     async fn voice_presence_and_refresh() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
         let (ta, ida) = register(&app, "erin").await;
@@ -2138,7 +2320,7 @@ mod tests {
 
     #[tokio::test]
     async fn guild_roles_moderation_and_message_lifecycle() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
         let (to, ido) = register(&app, "owner1").await;
         let (ta, ida) = register(&app, "admin1").await;
@@ -2401,7 +2583,7 @@ mod tests {
     #[tokio::test]
     async fn friends_blocks_dms_and_password_change() {
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
         let (ta, ida) = register(&app, "dm_alice").await;
         let (tb, idb) = register(&app, "dm_bob").await;
 
@@ -2460,12 +2642,14 @@ mod tests {
             Value::Null,
         )
         .await;
+        let send = encrypted_fixture(&state, &ida, &e2ee::dm_group(&ida, &idb)).await;
+        let edited = send(2);
         let (st, dm) = call(
             &app,
             "POST",
             &format!("/api/dms/{idb}/messages"),
             Some(&ta),
-            json!({"content": "hello bob"}),
+            send(1),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2475,11 +2659,11 @@ mod tests {
             "PATCH",
             &format!("/api/dms/{idb}/messages/{dmid}"),
             Some(&ta),
-            json!({"content": "hello bob!"}),
+            edited.clone(),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(dm2["content"], "hello bob!");
+        assert_eq!(dm2["content"], edited["content"]);
         let (st, hist) = call(
             &app,
             "GET",
@@ -2489,7 +2673,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(hist[0]["content"], "hello bob!");
+        assert_eq!(hist[0]["content"], edited["content"]);
         let (st, _) = call(
             &app,
             "DELETE",
@@ -2644,7 +2828,7 @@ mod tests {
 
     #[tokio::test]
     async fn attachments_upload_access_control_and_sanitization() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state);
         let (ta, _) = register(&app, "up_alice").await;
         let (tb, _) = register(&app, "up_bob").await;
@@ -2748,7 +2932,7 @@ mod tests {
 
     #[tokio::test]
     async fn replies_reactions_search_and_user_profiles() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state);
         let (ta, ida) = register(&app, "prof_alice").await;
         let (tb, _) = register(&app, "prof_bob").await;
@@ -2977,7 +3161,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_channels_and_member_overrides() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
         let (owner, _) = register(&app, "private_owner").await;
         let (alice, aid) = register(&app, "private_alice").await;
@@ -3288,7 +3472,7 @@ mod tests {
 
     #[tokio::test]
     async fn friend_voice_and_online_summary_respect_visibility() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
         let (ta, a) = register(&app, "voice_alice").await;
         let (tb, _) = register(&app, "voice_bob").await;
@@ -3556,7 +3740,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_roles_permissions_and_voice_moderation() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
         let (to, ido) = register(&app, "rb_owner").await;
@@ -3807,7 +3991,7 @@ mod tests {
 
     #[tokio::test]
     async fn community_suite_features_end_to_end() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
         let (to, ido) = register(&app, "suite_owner").await;
@@ -4311,7 +4495,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_pro_suite_end_to_end() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
         let (to, _ido) = register(&app, "pro_owner").await;
         let (tu, idu) = register(&app, "pro_member").await;
@@ -4738,7 +4922,7 @@ mod tests {
 
     #[tokio::test]
     async fn governance_quotas_and_security_hardening() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state);
         let (t_admin, _id_admin) = register(&app, "hub_admin").await;
         let (t_mem, id_mem) = register(&app, "hub_member").await;
@@ -5172,7 +5356,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_squad_seed_and_drag_sort() {
-        let mut state = test_state().await;
+        let mut state = legacy_guild_state().await;
         state.config.seed_default_guild = true;
         let app = router(state.clone());
 
@@ -5982,12 +6166,12 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // SSH / Plaintext Defense 3: attachment upload scrubs filename/mime to blob.enc / octet-stream.
+        // SSH / Plaintext Defense 3: encrypted attachment upload restricts filename/mime to blob.enc / octet-stream.
         let boundary = "----pqtest";
         let up_body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nchannel\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{general}\r\n\
-             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"passport_secret.pdf\"\r\nContent-Type: application/pdf\r\n\r\nCIPHERTEXT_BYTES\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.enc\"\r\nContent-Type: application/octet-stream\r\n\r\nCIPHERTEXT_BYTES\r\n\
              --{boundary}--\r\n"
         );
         let up_req = Request::builder()
@@ -6612,7 +6796,7 @@ mod tests {
 
     #[tokio::test]
     async fn autumn_media_pipeline_dedup_exif_range_multi_attachment_and_reaper() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
         let (ta, _) = register(&app, "media_alice").await;
         let (tb, _) = register(&app, "media_bob").await;
@@ -6924,7 +7108,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_backpressure_private_channel_visibility_msgpack_and_nearby() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
 
@@ -7153,7 +7337,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreads_acker_idempotency_and_dfa_mentions() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
 
@@ -7373,7 +7557,7 @@ mod tests {
         use base64::Engine as _;
         use sha2::{Digest, Sha256};
 
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let hub = state.hub.clone();
         let lk_key = state.config.media.default.key.clone();
         let lk_secret = state.config.media.default.secret.clone();
@@ -7632,13 +7816,9 @@ mod tests {
             Value::Null,
         )
         .await;
-        let dm_arr = dm_hist.as_array().unwrap();
         assert!(
-            dm_arr.iter().any(|m| m["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Voice call ended")),
-            "expected call summary DM after room_finished webhook, got {dm_arr:?}"
+            dm_hist.as_array().unwrap().is_empty(),
+            "no server-generated plaintext DM"
         );
     }
 
@@ -7653,12 +7833,14 @@ mod tests {
         let (t_stranger, id_stranger) = register(&app, "gdm_stranger").await;
 
         // 1. Saved Messages: Alice can post, edit, react, and list her own Saved Messages!
+        let save_message =
+            encrypted_fixture(&state, &id_alice, &e2ee::dm_group(&id_alice, &id_alice)).await;
         let (st_sav, sav_msg) = call(
             &app,
             "POST",
             "/api/saved-messages",
             Some(&t_alice),
-            json!({"content": "Euler formula: $$e^{i\\pi} + 1 = 0$$ and ```rust\nfn main() {}\n```"}),
+            save_message(1),
         )
         .await;
         assert_eq!(
@@ -7696,7 +7878,8 @@ mod tests {
                 VALUES(?1,?2,'doc.txt','text/plain',5,'dm','saved',?2,?3)")
                 .bind(aid).bind(&id_alice).bind(now()).execute(&state.db).await.unwrap();
         }
-        let save = json!({"content":"both","attachment_ids":["saved-a","saved-b"]});
+        let mut save = save_message(2);
+        save["attachment_ids"] = json!(["saved-a", "saved-b"]);
         let (one, two) = tokio::join!(
             call(
                 &app,
@@ -7726,14 +7909,7 @@ mod tests {
         assert_eq!(history[1]["attachments"].as_array().unwrap().len(), 2);
         let id = history[1]["id"].as_str().unwrap();
         let uri = format!("/api/dms/{id_alice}/messages/{id}");
-        let (_, edited) = call(
-            &app,
-            "PATCH",
-            &uri,
-            Some(&t_alice),
-            json!({"content":"both edited"}),
-        )
-        .await;
+        let (_, edited) = call(&app, "PATCH", &uri, Some(&t_alice), save_message(3)).await;
         assert_eq!(edited["attachments"].as_array().unwrap().len(), 2);
         assert_eq!(
             call(&app, "DELETE", &uri, Some(&t_alice), Value::Null)
@@ -7820,12 +7996,13 @@ mod tests {
         assert_eq!(grp2["members"].as_array().unwrap().len(), 3);
 
         // Post, react, edit, check cross-device unreads, ack, and issue LiveKit group call token!
+        let group_message = encrypted_fixture(&state, &id_bob, &format!("gdm:{grp_id}")).await;
         let (st_gm, gm) = call(
             &app,
             "POST",
             &format!("/api/groups/{grp_id}/messages"),
             Some(&t_bob),
-            json!({"content": "Check out $\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}$"}),
+            group_message(1),
         )
         .await;
         assert_eq!(st_gm, StatusCode::OK);
@@ -7891,7 +8068,7 @@ mod tests {
 
     #[tokio::test]
     async fn permissions_52bit_webhooks_discord_compat_bots_and_masquerade() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (t_owner, _id_owner) = register(&app, "p6_owner").await;
@@ -7934,6 +8111,10 @@ mod tests {
             .unwrap()
             .to_string();
 
+        sqlx::query("DROP TRIGGER fixture_plain")
+            .execute(&state.db)
+            .await
+            .unwrap();
         let (_, g_enc) = call(
             &app,
             "POST",
@@ -8457,7 +8638,7 @@ mod tests {
 
     #[tokio::test]
     async fn graceful_shutdown_closes_sockets_flushes_acker_and_reports_errors() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (st, reg) = call(
@@ -9123,7 +9304,7 @@ mod tests {
 
     #[tokio::test]
     async fn account_export_is_scoped_and_deletion_invalidates_all_sessions() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (st, b) = call(
@@ -9336,7 +9517,7 @@ mod tests {
 
     #[tokio::test]
     async fn ws_resume_replays_in_order_handles_expiry_and_enforces_revoked_permissions() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (st, owner) = call(
@@ -9470,8 +9651,8 @@ mod tests {
 
     #[tokio::test]
     async fn fts5_search_indexes_persian_english_edits_deletes_and_excludes_encrypted() {
-        let state = test_state().await;
-        let app = router(state);
+        let state = legacy_guild_state().await;
+        let app = router(state.clone());
 
         let (st, reg) = call(
             &app,
@@ -9649,6 +9830,10 @@ mod tests {
         assert!(after_del.as_array().unwrap().is_empty());
 
         // Encrypted guild rejects server-side search.
+        sqlx::query("DROP TRIGGER fixture_plain")
+            .execute(&state.db)
+            .await
+            .unwrap();
         let (st, enc_g) = call(
             &app,
             "POST",
@@ -9815,7 +10000,7 @@ mod tests {
 
     #[tokio::test]
     async fn p2_polls_bookmarks_edit_history_and_dm_privacy() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (_, a) = call(
@@ -9994,7 +10179,7 @@ mod tests {
             json!({"content": "hi from guild"}),
         )
         .await;
-        assert_eq!(st_dm1, StatusCode::OK);
+        assert_eq!(st_dm1, StatusCode::BAD_REQUEST); // Authorized, but plaintext is rejected.
         // Alice disables non-friend guild DMs -> rejected.
         let (st_pr, _) = call(
             &app,
@@ -10394,7 +10579,7 @@ mod tests {
 
     #[tokio::test]
     async fn guild_filtered_search_connections_profiles_and_group_call_tokens() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state);
 
         let (_, a) = call(
@@ -10627,7 +10812,7 @@ mod tests {
 
     #[tokio::test]
     async fn c09_b01_b02_private_threads_ephemeral_bots_and_rich_presence() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (_, a) = call(
@@ -10861,7 +11046,7 @@ mod tests {
 
     #[tokio::test]
     async fn s05_and_v07_full_v1_contract_openapi_and_voice_status_permissions() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         // 1. OpenAPI 3.1 contract covers all public route groups and documents ApiError schema.
@@ -11067,7 +11252,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "set TISCORD_MUSIC_BOT_BIN to a standalone bot executable"]
     async fn music_bot_dj_roles_fair_queue_vote_skip_and_playlists() {
-        let state = test_state().await;
+        let state = legacy_guild_state().await;
         let app = router(state.clone());
 
         let (t_owner, _owner_id) = register(&app, "music_owner").await;

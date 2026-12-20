@@ -485,7 +485,12 @@ pub async fn seed_default_squad(
         (&ch_announce, ANNOUNCEMENT_MSG, true),
         (&ch_general, GENERAL_MSG, false),
     ];
-    for (ch_id, body, pinned) in starter_msgs {
+    // Only legacy fixtures can contain server-authored guide messages.
+    let encrypted: bool = sqlx::query_scalar("SELECT is_encrypted FROM guilds WHERE id=?")
+        .bind(&gid)
+        .fetch_one(&mut *tx)
+        .await?;
+    for (ch_id, body, pinned) in starter_msgs.into_iter().filter(|_| !encrypted) {
         sqlx::query(
             "INSERT INTO messages (id, channel_id, author_id, content, created_at, pinned_at, pinned_by)
              VALUES (?, ?, ?, ?, ?, ?, ?)",

@@ -75,7 +75,18 @@ Installation governance, Primary Hub administration, regional voice routing, Hyb
 
 ---
 
-## Standalone Music Bot
+## Upgrade to required encryption
+
+Back up SQLite and uploads together before installing this version. Ask users to export their identity vaults and update the web and desktop clients with the server. Stop older writers before starting the new server. Migration 0045 runs on startup. It enables end-to-end encryption for existing guilds and group chats. New guilds and groups always use encryption. Old clients attempting plaintext sends, edits or unencrypted file uploads are rejected.
+
+* Existing plaintext messages and files remain in their original form, readable with the original access rules. Legacy messages are read-only and can still be deleted. Backups and past search indexes can contain plaintext. Existing encrypted history still needs its original keys.
+* The owner should sign in first, verify the registered devices and approve member devices in the security panel. Other members should open the updated client and enter the channel to request access. Newly admitted devices cannot recover earlier encrypted epochs automatically.
+* New DMs, Saved Messages, group chats, channel messages, thread replies and attachments use the client encryption flow. Voice in guilds also requires an admitted device. Calls no longer insert plaintext summaries.
+* Plaintext-dependent features, including server-side content search, webhooks, hybrid text writes and the current music bridge, are unavailable in encrypted guilds. Review these dependencies before upgrading. To roll back, restore the matched server, database and upload backup. Changes made after the backup will need separate recovery.
+
+## Standalone Music Bot (legacy installations only)
+
+The following instructions apply to earlier versions with unencrypted guilds. The current music bot cannot join encrypted guilds.
 
 Tiscord hosts the player panel and checks membership, roles and app permissions. The [standalone Rust music bot](https://github.com/TiscordRust/tiscord-music-bot) owns its database, search, playlists, queue and audio cache. It can run on a separate machine with outbound HTTPS and WebSocket access.
 

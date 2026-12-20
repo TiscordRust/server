@@ -660,6 +660,7 @@ pub async fn execute_webhook(
         attachments: Vec::new(),
         reply_to: None,
         reactions: Vec::new(),
+        legacy_plaintext: false,
         encryption_version: 0,
         e2ee_epoch: None,
         sender_device_id: None,

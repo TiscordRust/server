@@ -51,6 +51,7 @@ pub struct PinnedMessageOut {
     pub created_at: i64,
     pub pinned_at: i64,
     pub pinned_by: Option<String>,
+    pub legacy_plaintext: bool,
     pub encryption_version: i64,
     pub e2ee_epoch: Option<i64>,
     pub sender_device_id: Option<String>,
@@ -84,7 +85,7 @@ pub async fn list_pins(
     let rows: Vec<PinnedMessageOut> = sqlx::query_as(
         "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
                 m.content, m.created_at, m.pinned_at, pu.username AS pinned_by,
-                m.encryption_version, m.e2ee_epoch, m.sender_device_id
+                m.legacy_plaintext, m.encryption_version, m.e2ee_epoch, m.sender_device_id
          FROM messages m
          JOIN users u ON u.id = m.author_id
          LEFT JOIN users pu ON pu.id = m.pinned_by
@@ -233,6 +234,7 @@ pub struct ThreadMessageOut {
     pub author_avatar_updated_at: Option<i64>,
     pub content: String,
     pub created_at: i64,
+    pub legacy_plaintext: bool,
     pub encryption_version: i64,
     pub e2ee_epoch: Option<i64>,
     pub sender_device_id: Option<String>,
@@ -434,7 +436,7 @@ pub async fn list_thread_messages(
 
     let rows: Vec<ThreadMessageOut> = sqlx::query_as(
         "SELECT tm.id, tm.thread_id, tm.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                tm.content, tm.created_at, tm.encryption_version, tm.e2ee_epoch, tm.sender_device_id
+                tm.content, tm.created_at, tm.legacy_plaintext, tm.encryption_version, tm.e2ee_epoch, tm.sender_device_id
          FROM thread_messages tm
          JOIN users u ON u.id = tm.author_id
          WHERE tm.thread_id = ?
@@ -603,6 +605,7 @@ async fn post_thread_message_inner(
         author_avatar_updated_at: avatar_updated_at,
         content: content.to_string(),
         created_at: ts,
+        legacy_plaintext: false,
         encryption_version: enc_ver,
         e2ee_epoch,
         sender_device_id,

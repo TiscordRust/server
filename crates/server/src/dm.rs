@@ -481,6 +481,34 @@ pub async fn post_dm_message(
     Ok(Json(res?))
 }
 
+pub(crate) async fn require_dm_access(s: &AppState, me: &str, peer: &str) -> ApiResult<()> {
+    if peer != me {
+        if is_blocked_either(s, me, peer).await? {
+            return Err(ApiError::Forbidden("cannot message this user"));
+        }
+        if !are_friends(s, me, peer).await? {
+            let shared_guild: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM guild_members a
+                 JOIN guild_members b ON a.guild_id = b.guild_id
+                 WHERE a.user_id = ? AND b.user_id = ?",
+            )
+            .bind(me)
+            .bind(peer)
+            .fetch_one(&s.db)
+            .await?
+                > 0;
+            if !shared_guild
+                || !crate::p2_features::recipient_allows_non_friend_dm(&s.db, peer).await?
+            {
+                return Err(ApiError::Forbidden(
+                    "you can only message friends or mutual guild members who allow DMs",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn post_dm_message_inner(
     s: &AppState,
     me: &str,
@@ -489,31 +517,11 @@ async fn post_dm_message_inner(
 ) -> ApiResult<DmMessageOut> {
     s.action_limiter.check_message(me)?;
     let is_saved = peer == me;
-    if !is_saved {
-        if is_blocked_either(s, me, &peer).await? {
-            return Err(ApiError::Forbidden("cannot message this user"));
-        }
-        if !are_friends(s, me, &peer).await? {
-            let shared_guild: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM guild_members a
-                 JOIN guild_members b ON a.guild_id = b.guild_id
-                 WHERE a.user_id = ? AND b.user_id = ?",
-            )
-            .bind(me)
-            .bind(&peer)
-            .fetch_one(&s.db)
-            .await?
-                > 0;
-            if !shared_guild
-                || !crate::p2_features::recipient_allows_non_friend_dm(&s.db, &peer).await?
-            {
-                return Err(ApiError::Forbidden(
-                    "you can only message friends or mutual guild members who allow DMs",
-                ));
-            }
-        }
+    require_dm_access(s, me, &peer).await?;
+    if b.encryption_version != 1 {
+        return Err(ApiError::BadRequest("encrypted messages required"));
     }
-    let enc_ver = b.encryption_version.clamp(0, 1);
+    let enc_ver = 1;
     let max_len = if enc_ver > 0 { 24_000 } else { 4000 };
     let content = b.content.trim();
     if content.len() > max_len {
@@ -649,7 +657,7 @@ pub async fn edit_dm_message(
     .fetch_optional(&s.db)
     .await?;
     let existing = row.ok_or(ApiError::NotFound)?;
-    if b.encryption_version != existing.encryption_version {
+    if b.encryption_version != 1 || b.encryption_version != existing.encryption_version {
         return Err(ApiError::BadRequest(
             "editing cannot change message encryption",
         ));

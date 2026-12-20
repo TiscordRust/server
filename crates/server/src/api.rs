@@ -744,8 +744,6 @@ impl ChannelRow {
 pub struct NameBody {
     name: String,
     #[serde(default)]
-    is_encrypted: bool,
-    #[serde(default)]
     e2ee_admission_mode: Option<String>,
 }
 
@@ -800,11 +798,7 @@ pub async fn create_guild(
     }
     let id = new_id();
     let invite: String = new_id().chars().filter(|c| *c != '-').take(8).collect();
-    let e2ee_suite = if b.is_encrypted {
-        Some(tiscord_crypto::CIPHERSUITE_ID.to_string())
-    } else {
-        None
-    };
+    let e2ee_suite = tiscord_crypto::CIPHERSUITE_ID;
     let e2ee_admission_mode = match b.e2ee_admission_mode.as_deref() {
         Some("signed_ticket") => "signed_ticket",
         _ => "admin_approve",
@@ -820,8 +814,8 @@ pub async fn create_guild(
     .bind(&me)
     .bind(&invite)
     .bind(now())
-    .bind(b.is_encrypted as i64)
-    .bind(&e2ee_suite)
+    .bind(1_i64)
+    .bind(e2ee_suite)
     .bind(e2ee_admission_mode)
     .execute(&mut *tx)
     .await?;
@@ -834,7 +828,7 @@ pub async fn create_guild(
     .execute(&mut *tx)
     .await?;
     // Auto-admit all active devices belonging to the server creator into the encrypted guild.
-    if b.is_encrypted {
+    {
         let ts = now();
         sqlx::query(
             "INSERT OR IGNORE INTO e2ee_admission_requests
@@ -2444,6 +2438,7 @@ pub struct MessageOut {
     pub attachments: Vec<crate::uploads::AttachmentOut>,
     pub reply_to: Option<crate::rich::ReplyRef>,
     pub reactions: Vec<crate::rich::ReactionOut>,
+    pub legacy_plaintext: bool,
     pub encryption_version: i64,
     pub e2ee_epoch: Option<i64>,
     pub sender_device_id: Option<String>,
@@ -2474,6 +2469,7 @@ struct MessageRow {
     rep_id: Option<String>,
     rep_author: Option<String>,
     rep_content: Option<String>,
+    legacy_plaintext: bool,
     encryption_version: i64,
     e2ee_epoch: Option<i64>,
     sender_device_id: Option<String>,
@@ -2548,6 +2544,7 @@ impl MessageRow {
             attachments,
             reply_to,
             reactions,
+            legacy_plaintext: self.legacy_plaintext,
             encryption_version: self.encryption_version,
             e2ee_epoch: self.e2ee_epoch,
             sender_device_id: self.sender_device_id,
@@ -2581,7 +2578,7 @@ const CHANNEL_MSG_SELECT: &str =
             t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
             a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
             rm.id AS rep_id, COALESCE(rm.masquerade_name, ru.username) AS rep_author, rm.content AS rep_content,
-            m.encryption_version, m.e2ee_epoch, m.sender_device_id, rm.encryption_version AS rep_enc_ver
+            m.legacy_plaintext, m.encryption_version, m.e2ee_epoch, m.sender_device_id, rm.encryption_version AS rep_enc_ver
      FROM messages m
      JOIN users u ON u.id = m.author_id
      LEFT JOIN threads t ON t.parent_message_id = m.id
@@ -3015,6 +3012,7 @@ pub(crate) async fn post_message_inner(
         attachments,
         reply_to,
         reactions: Vec::new(),
+        legacy_plaintext: false,
         encryption_version: enc_ver,
         e2ee_epoch,
         sender_device_id,
@@ -3147,6 +3145,9 @@ pub(crate) async fn edit_inner(
     .fetch_optional(&s.db)
     .await?;
     let r = row.ok_or(ApiError::NotFound)?;
+    if is_enc && r.encryption_version != 1 {
+        return Err(ApiError::BadRequest("legacy messages are read-only"));
+    }
     if r.author_id != me {
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
@@ -3241,6 +3242,7 @@ pub(crate) async fn edit_inner(
         attachments,
         reply_to,
         reactions,
+        legacy_plaintext: false,
         encryption_version: r.encryption_version,
         e2ee_epoch: next_epoch,
         sender_device_id: next_dev,
@@ -3784,16 +3786,35 @@ pub async fn friend_close(
     Path(friend): Path<String>,
     Json(b): Json<CloseBody>,
 ) -> ApiResult<Json<Value>> {
-    let r = sqlx::query(
-        "UPDATE friendships SET close = ? WHERE owner_id = ? AND friend_id = ? AND status = 'accepted'",
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (own, other): (bool, bool) = sqlx::query_as(
+        "SELECT a.close, b.close FROM friendships a JOIN friendships b
+         ON b.owner_id=a.friend_id AND b.friend_id=a.owner_id
+         WHERE a.owner_id=? AND a.friend_id=? AND a.status='accepted' AND b.status='accepted'",
     )
-    .bind(b.close as i64)
     .bind(&me)
     .bind(&friend)
-    .execute(&s.db)
-    .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    if b.close && !own {
+        sqlx::query("UPDATE friendships SET close=1 WHERE owner_id=? AND friend_id=?")
+            .bind(&me)
+            .bind(&friend)
+            .execute(&mut *tx)
+            .await?;
+    } else if !b.close {
+        sqlx::query("UPDATE friendships SET close=0 WHERE (owner_id=?1 AND friend_id=?2) OR (owner_id=?2 AND friend_id=?1)")
+            .bind(&me).bind(&friend).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    if b.close && !own {
+        let event = if other {
+            "friend.close_accepted"
+        } else {
+            "friend.close_request"
+        };
+        s.hub.send(&friend, event, json!({"by":me})).await;
     }
     s.hub
         .send(
@@ -3806,7 +3827,9 @@ pub async fn friend_close(
     if !b.close {
         crate::remote::end_sessions_between(&s, &me, &friend).await?;
     }
-    Ok(Json(json!({ "close": b.close })))
+    Ok(Json(
+        json!({ "close": b.close, "mutual": b.close && other }),
+    ))
 }
 
 /// Decline an incoming request, cancel an outgoing request, or unfriend an existing friend.

@@ -160,7 +160,6 @@ pub async fn respond_call(
         s.hub
             .send(&row.caller_id, "call.declined", json!({ "id": id }))
             .await;
-        record_call_summary_dm(&s, &row, ended_ts, true).await;
         return Ok(Json(json!({ "status": "declined" })));
     }
 
@@ -258,7 +257,6 @@ async fn finish_call(s: &AppState, row: &CallRow) -> ApiResult<()> {
         for uid in [&row.caller_id, &row.callee_id] {
             s.hub.send(uid, "call.ended", json!({ "id": row.id })).await;
         }
-        record_call_summary_dm(s, row, ended_ts, row.status == "ringing").await;
         crate::livekit::delete_room(&s.config.media.default, &row.room).await;
     }
     Ok(())
@@ -275,95 +273,6 @@ pub async fn finish_call_by_id(s: &AppState, call_id: &str) -> ApiResult<()> {
         finish_call(s, &r).await?;
     }
     Ok(())
-}
-
-fn format_call_duration(secs: i64) -> String {
-    let secs = secs.max(1);
-    if secs >= 3600 {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-async fn record_call_summary_dm(s: &AppState, row: &CallRow, ended_ts: i64, missed: bool) {
-    // Zero-Knowledge invariant: never insert server-generated plaintext into a PQ-E2EE DM conversation.
-    let g1 = format!("dm:{}:{}", row.caller_id, row.callee_id);
-    let g2 = format!("dm:{}:{}", row.callee_id, row.caller_id);
-    let encrypted =
-        sqlx::query_scalar::<_, i64>("SELECT 1 FROM e2ee_groups WHERE group_id IN (?, ?) LIMIT 1")
-            .bind(&g1)
-            .bind(&g2)
-            .fetch_optional(&s.db)
-            .await;
-    if !matches!(encrypted, Ok(None)) {
-        return;
-    }
-
-    let is_video = row.video != 0;
-    let content = if missed {
-        if is_video {
-            "📹 Missed video call".to_string()
-        } else {
-            "📞 Missed voice call".to_string()
-        }
-    } else {
-        let dur = format_call_duration(ended_ts - row.created_at);
-        if is_video {
-            format!("📹 Video call ended · {dur}")
-        } else {
-            format!("📞 Voice call ended · {dur}")
-        }
-    };
-
-    let Ok((sender, sender_avatar)) = sqlx::query_as::<_, (String, Option<i64>)>(
-        "SELECT username, avatar_updated_at FROM users WHERE id = ?",
-    )
-    .bind(&row.caller_id)
-    .fetch_one(&s.db)
-    .await
-    else {
-        return;
-    };
-
-    let id = new_id();
-    if sqlx::query(
-        "INSERT INTO dm_messages (id, sender_id, recipient_id, content, created_at)
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(&id)
-    .bind(&row.caller_id)
-    .bind(&row.callee_id)
-    .bind(&content)
-    .bind(ended_ts)
-    .execute(&s.db)
-    .await
-    .is_err()
-    {
-        return;
-    }
-
-    let msg = crate::dm::DmMessageOut {
-        id,
-        sender_id: row.caller_id.clone(),
-        sender,
-        sender_avatar_updated_at: sender_avatar,
-        recipient_id: row.callee_id.clone(),
-        content,
-        created_at: ended_ts,
-        edited_at: None,
-        attachment: None,
-        attachments: Vec::new(),
-        reply_to: None,
-        reactions: Vec::new(),
-        encryption_version: 0,
-        e2ee_epoch: None,
-        sender_device_id: None,
-    };
-    s.hub.send(&row.caller_id, "dm.message", &msg).await;
-    s.hub.send(&row.callee_id, "dm.message", &msg).await;
 }
 
 pub async fn end_calls_between(s: &AppState, a: &str, b: &str) -> ApiResult<()> {

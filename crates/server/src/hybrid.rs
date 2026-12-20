@@ -570,15 +570,12 @@ pub async fn handle(s: &AppState, backend: &str, key: &str, request: Request) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        router,
-        tests::{call, test_state},
-    };
+    use crate::{router, tests::call};
     use tiscord_crypto::{ed25519_sign, generate_identity_keypair};
 
     #[tokio::test]
     async fn signed_create_replay_conflict_and_revocation() {
-        let s = test_state().await;
+        let s = crate::tests::legacy_guild_state().await;
         let app = router(s.clone());
         let (_, user) = call(
             &app,
