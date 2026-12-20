@@ -653,6 +653,8 @@ pub struct Telemetry {
     #[serde(default)]
     pub traffic_bytes: Option<u64>,
     #[serde(default)]
+    pub traffic_bps: Option<u64>,
+    #[serde(default)]
     pub hybrid: Option<HybridTelemetry>,
     #[serde(default)]
     pub replica: Option<ReplicaTelemetry>,
@@ -806,7 +808,17 @@ async fn poll(
     }
     let ts = now();
     if let Some(raw_tel) = b.telemetry {
-        let tel = sanitize_telemetry(raw_tel);
+        let mut tel = sanitize_telemetry(raw_tel);
+        // Derive a rate from consecutive host counters, ignoring restarts and stale intervals.
+        tel.traffic_bps = (|| {
+            let elapsed = ts - host.telemetry_at;
+            if !(1..=300).contains(&elapsed) {
+                return None;
+            }
+            let previous: Telemetry = serde_json::from_str(&host.telemetry).ok()?;
+            let delta = tel.traffic_bytes?.checked_sub(previous.traffic_bytes?)?;
+            Some(delta.saturating_mul(8) / elapsed as u64)
+        })();
         let traffic = tel.traffic_bytes;
         let json_tel = serde_json::to_string(&tel).unwrap_or_else(|_| "{}".into());
         sqlx::query(

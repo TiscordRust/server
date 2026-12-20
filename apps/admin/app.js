@@ -994,7 +994,8 @@ function voiceNodeEditor(parent, node) {
     const status = el("p", "RoomService: " + (node.healthy ? "Connected" : "Unavailable") + " · Last check: " + stamp(node.checked) + " · Last signed webhook: " + stamp(node.last_webhook));
     const traffic = node.traffic_bytes == null ? "No host traffic samples" :
       "Reported host traffic this month (UTC): " + fmtBytes(node.traffic_bytes) + " · Last sample: " + stamp(node.traffic_at);
-    panel.append(status, el("p", node.rooms + " / " + node.max_rooms + " rooms · " + traffic));
+    const rate = node.traffic_bps == null ? "" : " · Last interval: " + (node.traffic_bps / 1e6).toFixed(2) + " Mbps";
+    panel.append(status, el("p", node.rooms + " / " + node.max_rooms + " rooms · " + traffic + rate));
     action(panel, "Check connection", async () => {
       const result = await api(path + enc(node.id) + "/check", "POST", {});
       status.textContent = (result.connected ? "RoomService connected" : "Check DNS, HTTPS certificate and credentials") +

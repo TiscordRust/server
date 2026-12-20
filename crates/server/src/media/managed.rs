@@ -284,16 +284,37 @@ pub(crate) async fn list_nodes(
     .collect();
     // Only managed hosts reporting counters have usage data. Missing is not zero.
     let month = crate::operations::current_month_utc(now());
-    let usage: HashMap<String,(i64,i64)> = sqlx::query_as::<_,(String,i64,i64)>(
-        "SELECT backend, accumulated_bytes, updated_at FROM regional_budgets WHERE period_month=? AND last_counter_bytes>0"
-    ).bind(&month).fetch_all(&s.db).await?.into_iter().map(|(id,bytes,at)|(id,(bytes,at))).collect();
-    let nodes:Vec<_>=registry.managed.read().unwrap().values().map(|b|{
-        let checked=b.probe.load(Ordering::Relaxed);
-        json!({"id":b.id,"country":b.country,"region":b.region,"max_rooms":b.max_rooms,"status":b.status,
-            "public_url":b.public_url,"control_url":b.control_url,"healthy":b.healthy(),
-            "rooms":rooms.get(&b.id).copied().unwrap_or_default(),
-            "traffic_bytes":usage.get(&b.id).map(|v|v.0),"traffic_at":usage.get(&b.id).map(|v|v.1),
-            "checked":checked.abs(),"last_webhook":b.webhook.load(Ordering::Relaxed)})
+    let samples = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT backend, accumulated_bytes, updated_at FROM regional_budgets
+         WHERE period_month=? AND last_counter_bytes>0",
+    )
+    .bind(&month)
+    .fetch_all(&s.db)
+    .await?;
+    let usage: HashMap<_, _> = samples
+        .into_iter()
+        .map(|(id, bytes, at)| (id, (bytes, at)))
+        .collect();
+    let rates: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT backend, SUM(json_extract(telemetry, '$.traffic_bps')) FROM managed_hosts
+         WHERE backend IS NOT NULL AND telemetry_at >= ? AND json_valid(telemetry)
+         GROUP BY backend HAVING COUNT(json_extract(telemetry, '$.traffic_bps')) > 0",
+    )
+    .bind(now() - 180)
+    .fetch_all(&s.db)
+    .await?
+    .into_iter()
+    .collect();
+    let nodes: Vec<_> = registry.managed.read().unwrap().values().map(|b| {
+        let checked = b.probe.load(Ordering::Relaxed);
+        json!({
+            "id": b.id, "country": b.country, "region": b.region, "max_rooms": b.max_rooms,
+            "status": b.status, "public_url": b.public_url, "control_url": b.control_url,
+            "healthy": b.healthy(), "rooms": rooms.get(&b.id).copied().unwrap_or_default(),
+            "traffic_bytes": usage.get(&b.id).map(|v| v.0), "traffic_at": usage.get(&b.id).map(|v| v.1),
+            "traffic_bps": rates.get(&b.id), "checked": checked.abs(),
+            "last_webhook": b.webhook.load(Ordering::Relaxed)
+        })
     }).collect();
     Ok(Json(json!({"nodes":nodes})))
 }

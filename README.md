@@ -151,7 +151,6 @@ Open your HTTPS Tiscord URL on Android (**Install app**) or iOS Safari (**Share 
 | `TISCORD_JWT_SECRET` | *(required in prod)* | Long random secret (`openssl rand -hex 32`) |
 | `TISCORD_TOTP_KEY` | *(falls back to JWT secret)* | Optional dedicated secret for encrypting Superadmin TOTP 2FA seeds |
 | `TISCORD_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated reverse proxy IPs trusted to supply `X-Forwarded-For` |
-| `TISCORD_HBBR_PORT` | `21119` | Host loopback port for Compose `hbbr` service |
 | `LIVEKIT_URL` | `ws://localhost:7880` | Public LiveKit URL for clients (`wss://` in prod) |
 | `LIVEKIT_HTTP_URL` | derived from `LIVEKIT_URL` | Internal HTTP URL for LiveKit RoomService calls |
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key (must match `livekit.yaml`) |
