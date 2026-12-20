@@ -165,26 +165,6 @@ pub const SPECS: &[SettingSpec] = &[
         live: false,
         default_val: "",
     },
-    SettingSpec {
-        key: "TISCORD_HBBR_PORT",
-        category: "voice",
-        label: "RustDesk hbbr Port",
-        description: "Private loopback WebSocket port for RustDesk screen sharing relay. Export to .env + restart.",
-        kind: "number",
-        is_secret: false,
-        live: false,
-        default_val: "21119",
-    },
-    SettingSpec {
-        key: "TISCORD_HBBR_WS",
-        category: "voice",
-        label: "RustDesk hbbr WS Address",
-        description: "Override socket address for internal RustDesk relay proxy (e.g. 127.0.0.1:21119). Export to .env + restart.",
-        kind: "text",
-        is_secret: false,
-        live: false,
-        default_val: "",
-    },
     // --- Auth, Push & Observability ---
     SettingSpec {
         key: "TISCORD_METRICS_TOKEN",
@@ -441,16 +421,6 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
                 }
             }
             Ok(urls.join(","))
-        }
-        "TISCORD_HBBR_PORT" => {
-            let n: u16 = raw
-                .trim()
-                .parse()
-                .map_err(|_| ApiError::BadRequest("port must be between 1 and 65535"))?;
-            if n == 0 {
-                return Err(ApiError::BadRequest("port must be between 1 and 65535"));
-            }
-            Ok(n.to_string())
         }
         "TISCORD_NODE_COUNTRY" => {
             let cleaned: String = raw

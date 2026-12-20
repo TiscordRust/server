@@ -262,13 +262,13 @@ TISCORD_UPDATE=web
 : > "$DEPLOY/calls"
 TISCORD_UPDATE=server
 (update_component)
-[[ $(cat "$DEPLOY/calls") == $'compose pull --quiet tiscord\ncompose up -d --no-build --no-deps hbbr tiscord' ]]
+[[ $(cat "$DEPLOY/calls") == $'compose pull --quiet tiscord\ncompose up -d --no-build --no-deps tiscord' ]]
 
 : > "$DEPLOY/calls"
 TISCORD_UPDATE=both
 (CHECK_HEALTH=1; update_component)
 [[ $(head -n2 "$DEPLOY/calls" | sort) == $'compose pull --quiet tiscord\ncompose pull --quiet web' ]]
-[[ $(tail -n+3 "$DEPLOY/calls") == $'compose build web\ncompose up -d --no-build --no-deps hbbr tiscord\ncheck API\ncompose run --rm --no-deps web' ]]
+[[ $(tail -n+3 "$DEPLOY/calls") == $'compose build web\ncompose up -d --no-build --no-deps tiscord\ncheck API\ncompose run --rm --no-deps web' ]]
 
 : > "$DEPLOY/calls"
 if (curl() { return 1; }; sleep() { :; }; update_component) >/dev/null 2>&1; then exit 1; fi
@@ -276,7 +276,7 @@ if grep -q 'compose run' "$DEPLOY/calls"; then exit 1; fi
 
 : > "$DEPLOY/calls"
 (TISCORD_BUILD_LOCAL=1; update_component)
-[[ $(cat "$DEPLOY/calls") == $'compose build tiscord\ncompose build web\ncompose up -d --no-build --no-deps hbbr tiscord\ncompose run --rm --no-deps web' ]]
+[[ $(cat "$DEPLOY/calls") == $'compose build tiscord\ncompose build web\ncompose up -d --no-build --no-deps tiscord\ncompose run --rm --no-deps web' ]]
 
 : > "$DEPLOY/calls"
 TISCORD_MODE=http

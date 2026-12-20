@@ -171,8 +171,13 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
                 .unwrap();
         assert_eq!(claims.video.room, room);
         assert!(reply["screen_ticket"].is_null());
-        assert_eq!(claims.video.can_publish_sources, ["microphone"]);
-        assert_eq!(claims.video.can_publish_data, Some(false));
+        assert_eq!(reply["audio_only"], false);
+        assert_eq!(reply["screen_transport"], "livekit");
+        assert_eq!(
+            claims.video.can_publish_sources,
+            ["microphone", "camera", "screen_share", "screen_share_audio"]
+        );
+        assert_eq!(claims.video.can_publish_data, Some(true));
     }
     assert_eq!(
         call(&app, "POST", &endpoint, Some(&owner), Value::Null)

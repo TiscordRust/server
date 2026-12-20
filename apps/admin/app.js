@@ -992,7 +992,10 @@ function voiceNodeEditor(parent, node) {
   if (node) {
     const stamp = time => time > 1 ? new Date(time * 1000).toLocaleString() : "Pending";
     const status = el("p", "RoomService: " + (node.healthy ? "Connected" : "Unavailable") + " · Last check: " + stamp(node.checked) + " · Last signed webhook: " + stamp(node.last_webhook));
-    panel.append(status);
+    const traffic = node.traffic_bytes == null ? "No host traffic samples" :
+      "Reported host traffic this month (UTC): " + fmtBytes(node.traffic_bytes) + " · Last sample: " + stamp(node.traffic_at);
+    const rate = node.traffic_bps == null ? "" : " · Last interval: " + (node.traffic_bps / 1e6).toFixed(2) + " Mbps";
+    panel.append(status, el("p", node.rooms + " / " + node.max_rooms + " rooms · " + traffic + rate));
     action(panel, "Check connection", async () => {
       const result = await api(path + enc(node.id) + "/check", "POST", {});
       status.textContent = (result.connected ? "RoomService connected" : "Check DNS, HTTPS certificate and credentials") +
@@ -1109,7 +1112,7 @@ async function nodes() {
     previewCard.append(el("p", "No voice channels exist yet."));
   }
 
-  const routes = card("Voice routing", data.routes.length ? "Choose one destination to fix the region or several to let the first participant decide. Changes take effect after the call ends. Regional rooms support microphones only." : "No channels have regional destinations in the media registry.");
+  const routes = card("Voice routing", data.routes.length ? "Choose one destination to fix the region or several to let the first participant decide. Changes take effect after the call ends. Microphones, cameras, screen video and system audio use the same media node." : "No channels have regional destinations in the media registry.");
   for (const route of data.routes) {
     if (!canRoute) {
       row(routes, route.guild + " / " + route.name, "Candidates: " + route.candidates.join(", "), pill([...(route.allow_default ? ["Default"] : []), ...route.allowed].join(", ")));
@@ -1517,7 +1520,7 @@ async function updates() {
         ? [["regional", "regional"], ["caddy", "caddy"], ["livekit", "livekit"]]
         : h.role === "edge"
           ? [["livekit", "livekit"], ["caddy", "caddy"]]
-          : [["tiscord", "tiscord"], ["livekit", "livekit"], ["caddy", "caddy"], ["hbbr", "hbbr"]];
+          : [["tiscord", "tiscord"], ["livekit", "livekit"], ["caddy", "caddy"]];
       fields(opsFold, {
         service: [svcList[0][0], svcList, "Allowlisted service"],
         recreate: false,

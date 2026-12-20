@@ -86,10 +86,6 @@ fn valid_name(s: &str) -> bool {
 }
 
 impl Backend {
-    pub fn audio_only(&self) -> bool {
-        self.id != DEFAULT
-    }
-
     pub fn healthy(&self) -> bool {
         let checked = self.probe.load(Ordering::Relaxed);
         checked == 0 || checked >= now() - 60
@@ -190,7 +186,7 @@ impl Backend {
 
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
-            "id": self.id, "region": self.region, "audio_only": self.audio_only(),
+            "id": self.id, "region": self.region, "audio_only": false,
             "country": self.country, "available": self.is_active() && self.healthy()
         })
     }

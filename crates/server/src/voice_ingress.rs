@@ -170,16 +170,10 @@ pub async fn handle_livekit_webhook(
             // TrackType::Video == 1 in LiveKit protobuf.
             if let (Some(p), Some(track)) = (event.participant.as_ref(), event.track.as_ref())
                 && track.r#type == 1
-                && (backend.audio_only()
-                    || track.width > MAX_VIDEO_WIDTH
-                    || track.height > MAX_VIDEO_HEIGHT)
+                && (track.width > MAX_VIDEO_WIDTH || track.height > MAX_VIDEO_HEIGHT)
             {
                 let uid = p.identity.trim();
-                let reason = if backend.audio_only() {
-                    "Video publishing is disabled on audio-only regional media backends"
-                } else {
-                    "Video resolution exceeds 4K UHD (3840x2160) maximum"
-                };
+                let reason = "Video resolution exceeds 4K UHD (3840x2160) maximum";
                 tracing::warn!(
                     "voice-ingress: muting disallowed video track {} ({}x{}) from {} in {}: {}",
                     track.sid,

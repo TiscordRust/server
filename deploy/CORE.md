@@ -21,7 +21,7 @@ sudo tiscord status
 curl -fsS https://api.example.org/readyz
 ~~~
 
-Open https://api.example.org/admin/ as the owner. Expect the API, hbbr relay and Caddy, with no LiveKit ports, client image, web volume or voice credentials required. Chat works immediately. A voice token request returns 503 until configured.
+Open https://api.example.org/admin/ as the owner. Expect the API and Caddy, with no LiveKit ports, client image, web volume or voice credentials required. Chat works immediately. A voice token request returns 503 until configured.
 
 Set TISCORD_LOCAL_WEB=1 to publish locally and omit TISCORD_WEB_ORIGIN for same-origin browsing. Set TISCORD_LOCAL_VOICE=1 to generate local keys, provide LIVEKIT_DOMAIN=lk.example.org and open the media ports below. Existing standalone and primary roles remain available.
 

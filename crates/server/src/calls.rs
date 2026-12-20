@@ -220,7 +220,7 @@ pub async fn call_token(
         "url": s.config.media.default.public_url,
         "token": token,
         "room": row.room,
-        "screen_ticket": crate::screen::ticket(&s, &row.room, &me, true)?,
+        "screen_transport": "livekit",
         "video": row.video != 0,
     })))
 }
