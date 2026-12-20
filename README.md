@@ -6,34 +6,44 @@ Rust and Axum API, WebSocket events, SQLite storage, administration, LiveKit coo
 
 ## Install the Stable Release
 
-> [!NOTE]
-> Use the **`main` branch** for production communities. Want preview builds and bleeding-edge features? Follow the [`dev` branch guide](https://github.com/TiscordRust/docs/blob/main/DEVELOPMENT.md).
+[English guide](https://tiscordrust.github.io/#/en/install) · [راهنمای فارسی](https://tiscordrust.github.io/#/fa/install) · [All projects](https://github.com/TiscordRust)
 
-1. **Prepare a Linux host** (`x86_64` or `arm64`) with root/sudo access, Bash, and `curl`. Open TCP **80, 443, 7881** and UDP **50000–50100** in your provider's firewall.
-2. **Run the one-command installer** (sets up Docker Compose, Tiscord, LiveKit, and Caddy):
+For a **fresh Linux host**, use [Tiscord Deploy](https://github.com/TiscordRust/deploy). The command downloads the current main installer. Review [the script](https://github.com/TiscordRust/deploy/blob/main/install.sh) before running as root. For a reproducible installation pin the installer revision and component image digests.
 
-   ```sh
-   curl -fsSL https://raw.githubusercontent.com/TiscordRust/server/main/install.sh | sudo TISCORD_BRANCH=main bash
-   ```
+~~~sh
+curl -fsSL https://raw.githubusercontent.com/TiscordRust/deploy/main/install.sh | sudo bash
+~~~
 
-3. **Choose role & domain.** Press Enter for **Standalone Server**, then Enter for free automatic HTTPS via `sslip.io`. For your own domain, point two DNS `A` records (`chat.example.com` and `lk.chat.example.com`) to your server's IPv4 address first, then select option 2.
-4. **Create the owner account.** Enter a username and password (or leave the password blank to auto-generate a strong one). Configuration is saved to `/opt/tiscord/deploy/.env`.
-5. **Sign in.** Open your HTTPS URL in a browser or connect from the [desktop app](https://github.com/TiscordRust/client/releases/latest). Use `sudo tiscord status` or `sudo tiscord logs tiscord` to inspect services.
+| Layout | Choose | Next step |
+| --- | --- | --- |
+| Everything on one VPS | 1 · EZ Mode | [DNS, ports and owner login](https://tiscordrust.github.io/#/en/install) |
+| API, SQLite and uploads | 2 · Core | Choose local web and local media independently. |
+| Separate browser host | 3 · Web | [Configure the allowed origin on Core first](https://tiscordrust.github.io/#/en/split). |
+| Additional country | 4 · Media node | [Pair a LiveKit destination](https://tiscordrust.github.io/#/en/voice). |
 
-> [!TIP]
-> - Using **Cloudflare**? Set both DNS records to **DNS only** (grey cloud) so Caddy can issue certificates and WebRTC traffic is not proxied.
-> - Port 443 already in use? See [alternate HTTPS and media ports](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#shared-test-hosts).
-> - Unattended installs never print the owner password to logs — run `sudo tiscord info` privately to retrieve it.
+Allow TCP 80 and 443 on public hosts. Media hosts also need TCP 7881 and UDP 3478, 40000–40999 and 50000–50100. On Core, open the printed HTTPS address followed by /admin/ and use a private terminal for the generated owner login.
+
+~~~sh
+sudo /opt/tiscord-deploy/manage credentials
+sudo /opt/tiscord-deploy/manage check
+~~~
+
+![Tiscord owner console overview](https://raw.githubusercontent.com/TiscordRust/docs/main/screenshots/superadmin-overview.png)
 
 ### Independent web and LiveKit
 
-Choose option 6 or set `TISCORD_ROLE=core` to install the API, administration, storage and screen relay independently. The [split deployment guide](deploy/CORE.md) covers separate web and voice hosts, mixed layouts, maintenance, migration and rollback. Existing standalone installations keep their current topology.
+Web serves the client bundle. Core stores accounts, permissions, messages and uploads. Each LiveKit node forwards live media and reports signed events to Core. Use [the deployment planner](https://tiscordrust.github.io/#/en/host) to select a layout.
 
 ### Per-channel voice regions
 
 Open **Nodes & Voice** in the installation admin console to add LiveKit destinations, test RoomService and assign one or more regions per voice channel. Clear **Default** to restrict a channel to its selected regions. The first participant pins the room until the call ends. All four sources (microphone, camera, screen and system audio) use the selected LiveKit destination. Upgrade clients and server together for screen sharing. See the [Persian setup and maintenance guide](deploy/REGIONS.fa.md).
 
+![The Lobby channel assigned to Frankfurt](https://raw.githubusercontent.com/TiscordRust/docs/main/screenshots/channel-routing.png)
+
 ### Deployment Roles
+
+The following menu is specific to the **original server installer** in this repository. Existing installations under /opt/tiscord should keep their CLI and follow the [migration guide](deploy/CORE.md). Do not mix its menu numbers or commands with Tiscord Deploy.
+
 
 Run `bash install.sh --plan` in a checkout to preview choices without root or host changes. Check a server's saved role with `sudo tiscord node`.
 
@@ -44,6 +54,7 @@ Run `bash install.sh --plan` in a checkout to preview choices without root or ho
 | 3. Full Replica Node | `replica` | [Full database & uploads standby](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#full-replica) with fenced manual handoff. |
 | 4. Edge Node | `edge` | Dedicated HTTPS LiveKit host with optional local channel mirror; no Tiscord API or login. |
 | 5. Hybrid Node | `hybrid` | [Regional outage room](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#hybrid-outage-room) for approved browsers, local audio, and queued messages. |
+| 6. Core | `core` | API and storage with optional web and local media. |
 
 > [!IMPORTANT]
 > Deploying a **Germany Primary + Iran Edge/Hybrid** topology? Start with the [installation and verification guide](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal traffic and use the [backend registry](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#backend-registry), [room policy](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#room-policy), and [peer enrollment](https://github.com/TiscordRust/docs/blob/main/NODE_ARCHITECTURE.md#peer-enrollment) for regional channel calls.
@@ -80,6 +91,10 @@ Back up the node before upgrading. Existing queues, playlists, cache files and r
 To run the integration test, set `TISCORD_MUSIC_BOT_BIN` to the absolute path of the compiled bot and run `cargo test -p tiscord-server music_bot_dj -- --ignored`. It starts a temporary local server and bot and checks playback with a local cache fixture.
 
 ## Updates
+
+For /opt/tiscord-deploy follow the [backup and update guide](https://tiscordrust.github.io/#/en/care). Update web and desktop clients before upgrading Core for native LiveKit screen sharing.
+
+### Original /opt/tiscord installations
 
 > [!WARNING]
 > **Upgrading from the older combined image?** Run `sudo tiscord backup` and then `sudo tiscord update` once to mount the split web volume and install the component update commands while preserving your database, uploads, and `.env`.
