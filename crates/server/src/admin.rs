@@ -77,6 +77,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/events", get(search_events))
         .route("/api/admin/system", get(get_system_info))
         .route("/api/admin/config", get(list_runtime_config).put(update_runtime_config))
+        .route("/api/admin/voice/nodes", get(media::list_nodes))
+        .route("/api/admin/voice/nodes/{id}", put(media::save_node).delete(media::delete_node))
+        .route("/api/admin/voice/nodes/{id}/check", post(media::check_node))
         .route("/api/admin/voice/check", post(check_voice))
         .route("/api/admin/config/env-export", post(export_runtime_env))
         .route("/api/admin/config/{key}", axum::routing::delete(reset_runtime_config))
@@ -529,16 +532,22 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
     for (channel, backend) in enabled {
         by_channel.entry(channel).or_default().push(backend);
     }
+    let restricted: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT channel_id FROM voice_regional_only")
+            .fetch_all(&s.db)
+            .await?
+            .into_iter()
+            .collect();
     let routes: Vec<_> = voice_channels
         .iter()
         .filter_map(|(id, guild, name)| {
             let candidates = s.config.media.candidates(id);
             let allowed = by_channel.remove(id).unwrap_or_default();
-            if candidates.is_empty() && allowed.is_empty() {
+            if candidates.is_empty() && allowed.is_empty() && !restricted.contains(id) {
                 return None;
             }
             Some(json!({
-                "id": id, "guild": guild, "name": name, "candidates": candidates, "allowed": allowed
+                "id": id, "guild": guild, "name": name, "candidates": candidates, "allowed": allowed, "allow_default": !restricted.contains(id)
             }))
         })
         .collect();
@@ -642,6 +651,7 @@ async fn quota(
 #[derive(Deserialize)]
 struct Regions {
     voice_backends: Vec<String>,
+    allow_default: Option<bool>,
 }
 async fn regions(
     State(s): State<AppState>,
@@ -652,6 +662,7 @@ async fn regions(
     if !actor.role.can_manage_voice_regions() {
         return Err(ApiError::Forbidden("operator or owner role required"));
     }
+    let _guard = s.config.media.changes.read().await;
     let ids = input.voice_backends;
     let candidates = s.config.media.candidates(&id);
     if ids.len() > candidates.len()
@@ -668,6 +679,29 @@ async fn regions(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(ApiError::NotFound)?;
+    let was_default = !media::regional_only(&mut tx, &id).await?;
+    let allow_default = input.allow_default.unwrap_or(was_default);
+    if !allow_default && ids.is_empty() {
+        return Err(ApiError::BadRequest("select at least one destination"));
+    }
+    if was_default != allow_default {
+        if actor.role == Role::Operator && !actor.allowed_hosts.is_empty() {
+            return Err(ApiError::Forbidden(
+                "unrestricted operator required to change the default route",
+            ));
+        }
+        if allow_default {
+            sqlx::query("DELETE FROM voice_regional_only WHERE channel_id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("INSERT INTO voice_regional_only(channel_id) VALUES(?)")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     let old: Vec<String> =
         sqlx::query_scalar("SELECT backend_id FROM voice_channel_backends WHERE channel_id=?")
             .bind(&id)
@@ -715,7 +749,7 @@ async fn regions(
         &actor,
         "voice.regions",
         &id,
-        json!({"before":old,"after":ids}),
+        json!({"before":old,"after":ids,"allow_default":allow_default,"previous_default":was_default}),
     )
     .await?;
     tx.commit().await?;
@@ -1198,8 +1232,9 @@ async fn route_preview(
             .await?;
     let candidates = s.config.media.candidates(&id);
 
+    let allow_default = !media::regional_only(&mut *s.db.acquire().await?, &id).await?;
     let mut ordered = vec![media::DEFAULT.to_string()];
-    for c in candidates {
+    for c in &candidates {
         if !ordered.contains(c) {
             ordered.push(c.clone());
         }
@@ -1215,7 +1250,11 @@ async fn route_preview(
     for backend_id in ordered {
         let is_default = backend_id == media::DEFAULT;
         let is_candidate = is_default || candidates.contains(&backend_id);
-        let is_allowed = is_default || allowed.contains(&backend_id);
+        let is_allowed = if is_default {
+            allow_default
+        } else {
+            allowed.contains(&backend_id)
+        };
         let rooms: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM voice_room_backends WHERE backend_id=?")
                 .bind(&backend_id)
@@ -1275,6 +1314,8 @@ async fn route_preview(
             "Not enabled in channel allowlist"
         } else if !backend.is_active() {
             "Backend status is not Active"
+        } else if !backend.healthy() {
+            "RoomService unavailable or checking"
         } else if at_capacity {
             "At room capacity"
         } else if !peer_trusted {
@@ -1287,6 +1328,7 @@ async fn route_preview(
             && is_candidate
             && is_allowed
             && backend.is_active()
+            && backend.healthy()
             && !at_capacity
             && peer_trusted;
         if selectable {
@@ -2309,15 +2351,12 @@ async fn check_voice(State(s): State<AppState>, actor: PanelUser) -> ApiResult<J
     }
     // Probe only the active configuration. Never accept a URL from this request.
     let registry = &s.config.media;
-    let control = match crate::livekit::client_for(&registry.default) {
-        None => "unconfigured",
-        Some(client) => {
-            if client.list_rooms(Vec::new()).await.is_ok() {
-                "connected"
-            } else {
-                "failed"
-            }
-        }
+    let control = if registry.default.control_url.is_empty() {
+        "unconfigured"
+    } else if registry.default.probe_control().await {
+        "connected"
+    } else {
+        "failed"
     };
     Ok(Json(json!({
         "control": control,

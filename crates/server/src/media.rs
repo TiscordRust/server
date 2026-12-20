@@ -1,7 +1,10 @@
 //! Operator-configured LiveKit endpoints and durable guild voice assignments.
 use std::{collections::HashMap, fs, path::Path, sync::Arc};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI64, Ordering};
+mod managed;
+pub(crate) use managed::{check_node, delete_node, list_nodes, save_node};
 use sqlx::SqlitePool;
 
 use crate::{
@@ -13,7 +16,7 @@ use crate::{
 pub const DEFAULT: &str = "default";
 pub const TOKEN_TTL: u64 = 3600;
 
-#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Active,
@@ -39,6 +42,11 @@ struct Entry {
 #[derive(Clone)]
 pub struct Backend {
     pub id: String,
+    country: String,
+    // Zero means unchecked legacy/dev configuration. -1 is pending. Other values
+    // encode the last probe time, negative on failure.
+    probe: Arc<AtomicI64>,
+    webhook: Arc<AtomicI64>,
     pub region: String,
     pub public_url: String,
     pub control_url: String,
@@ -52,6 +60,8 @@ pub struct Backend {
 pub struct Registry {
     pub default: Backend,
     pub last_default_webhook: Arc<std::sync::atomic::AtomicI64>,
+    pub(crate) changes: Arc<tokio::sync::RwLock<()>>,
+    managed: Arc<std::sync::RwLock<HashMap<String, Backend>>>,
     extras: Arc<HashMap<String, Backend>>,
     routes: Arc<HashMap<String, Vec<String>>>,
 }
@@ -78,6 +88,15 @@ fn valid_name(s: &str) -> bool {
 impl Backend {
     pub fn audio_only(&self) -> bool {
         self.id != DEFAULT
+    }
+
+    pub fn healthy(&self) -> bool {
+        let checked = self.probe.load(Ordering::Relaxed);
+        checked == 0 || checked >= now() - 60
+    }
+
+    pub fn received_webhook(&self) {
+        self.webhook.store(now(), Ordering::Relaxed);
     }
 
     pub fn status_label(&self) -> &'static str {
@@ -109,10 +128,70 @@ impl Backend {
         Ok(())
     }
 
+    // Discovery and token issuance share the same eligibility checks. Existing rooms
+    // survive maintenance and capacity changes, but never move to another server.
+    async fn blocked(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        pinned: bool,
+    ) -> ApiResult<Option<&'static str>> {
+        if self.status == Status::Disabled {
+            return Ok(Some("Voice server disabled"));
+        }
+        if !self.healthy() {
+            return Ok(Some("Voice server offline or checking"));
+        }
+        if self.id != DEFAULT {
+            match self.require_trusted(conn).await {
+                Err(ApiError::Forbidden(reason)) => return Ok(Some(reason)),
+                other => other?,
+            }
+        }
+        if pinned {
+            return Ok(None);
+        }
+        if !self.is_active() {
+            return Ok(Some("Draining for maintenance"));
+        }
+        let draining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_jobs j JOIN managed_hosts h ON j.host=h.id WHERE h.backend=? AND j.closed IS NULL AND j.component!='web')")
+            .bind(&self.id).fetch_one(&mut *conn).await?;
+        if draining {
+            return Ok(Some("backend draining for maintenance"));
+        }
+        if self.id != DEFAULT {
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM regional_budgets WHERE backend=? AND period_month=? AND auto_block!=0 AND monthly_limit_gb>0 AND accumulated_bytes>=monthly_limit_gb*1073741824.0*max(hard_pct,1)/100.0)")
+                .bind(&self.id).bind(crate::operations::current_month_utc(now())).fetch_one(&mut *conn).await?;
+            if blocked {
+                return Ok(Some("regional traffic budget reached"));
+            }
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM voice_room_backends WHERE backend_id=?")
+                    .bind(&self.id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if count >= i64::from(self.max_rooms) {
+                return Ok(Some("Room capacity reached"));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn choice(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        pinned: bool,
+    ) -> ApiResult<serde_json::Value> {
+        let reason = self.blocked(conn, pinned).await?;
+        let mut value = self.summary();
+        value["available"] = serde_json::json!(reason.is_none());
+        value["reason"] = serde_json::json!(reason);
+        Ok(value)
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id, "region": self.region, "audio_only": self.audio_only(),
-            "available": self.status == Status::Active
+            "country": self.country, "available": self.is_active() && self.healthy()
         })
     }
 }
@@ -128,6 +207,7 @@ pub async fn configure(db: &SqlitePool, config: &mut crate::config::Config) -> R
     if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
         config.media.load(Path::new(&path))?;
     }
+    config.media.load_managed(db, config).await?;
     Ok(())
 }
 
@@ -215,6 +295,9 @@ impl Registry {
             last_default_webhook: Default::default(),
             default: Backend {
                 id: DEFAULT.into(),
+                country: String::new(),
+                probe: Default::default(),
+                webhook: Default::default(),
                 region,
                 public_url,
                 control_url,
@@ -223,6 +306,8 @@ impl Registry {
                 status: Status::Active,
                 max_rooms: u32::MAX,
             },
+            changes: Default::default(),
+            managed: Default::default(),
             extras: Default::default(),
             routes: Default::default(),
         }
@@ -296,6 +381,9 @@ impl Registry {
                 e.id.clone(),
                 Backend {
                     id: e.id,
+                    country: String::new(),
+                    probe: Default::default(),
+                    webhook: Default::default(),
                     region: e.region,
                     public_url: e.public_url,
                     control_url: e.control_url,
@@ -311,42 +399,58 @@ impl Registry {
         Ok(())
     }
 
-    pub fn backend(&self, id: &str) -> ApiResult<&Backend> {
+    pub fn backend(&self, id: &str) -> ApiResult<Backend> {
         if id == DEFAULT {
             self.require_default()?;
-            return Ok(&self.default);
+            return Ok(self.default.clone());
         }
         self.extras
             .get(id)
+            .cloned()
+            .or_else(|| self.managed.read().unwrap().get(id).cloned())
             .ok_or(ApiError::Conflict("assigned media backend unavailable"))
     }
 
-    pub fn for_issuer(&self, issuer: &str) -> ApiResult<&Backend> {
+    pub fn for_issuer(&self, issuer: &str) -> ApiResult<Backend> {
         self.extras
             .values()
             .chain([&self.default])
+            .chain(self.managed.read().unwrap().values())
             .find(|b| !b.key.is_empty() && b.key == issuer)
+            .cloned()
             .ok_or(ApiError::Unauthorized)
     }
 
-    // Whitelist the public fields. Backend also contains LiveKit credentials.
+    fn all(&self) -> Vec<Backend> {
+        let mut backends: Vec<_> = self
+            .extras
+            .values()
+            .chain(self.managed.read().unwrap().values())
+            .cloned()
+            .collect();
+        backends.sort_by(|a, b| a.id.cmp(&b.id));
+        backends.insert(0, self.default.clone());
+        backends
+    }
+
     pub fn inventory(&self) -> Vec<serde_json::Value> {
-        let mut backends: Vec<_> = self.extras.values().collect();
-        backends.sort_by_key(|b| &b.id);
-        std::iter::once(&self.default)
-            .chain(backends)
+        self.all()
+            .iter()
             .map(|b| {
-                serde_json::json!({"id":b.id, "region":b.region, "status":b.status_label(),
-                "capacity":(b.id != DEFAULT).then_some(b.max_rooms)})
+                serde_json::json!({
+                    "id":b.id, "region":b.region, "country":b.country, "status":b.status_label(),
+                    "healthy":b.healthy() && b.status != Status::Disabled,
+                    "capacity":(b.id != DEFAULT).then_some(b.max_rooms)
+                })
             })
             .collect()
     }
 
-    pub fn candidates(&self, channel: &str) -> &[String] {
-        self.routes
-            .get(channel)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    pub fn candidates(&self, channel: &str) -> Vec<String> {
+        let mut ids = self.routes.get(channel).cloned().unwrap_or_default();
+        ids.extend(self.managed.read().unwrap().keys().cloned());
+        ids.sort();
+        ids
     }
 
     pub async fn assign(
@@ -355,7 +459,8 @@ impl Registry {
         channel: &str,
         aware: bool,
         choice: Option<&str>,
-    ) -> ApiResult<(&Backend, String)> {
+    ) -> ApiResult<(Backend, String)> {
+        let _guard = self.changes.read().await;
         // Acquire SQLite's writer lock before checking both the channel and the backend quota.
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<(String, String)> = sqlx::query_as(
@@ -385,10 +490,8 @@ impl Registry {
             (backend, room)
         } else {
             let requested = choice.unwrap_or(DEFAULT);
-            let draining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_jobs j JOIN managed_hosts h ON j.host=h.id WHERE h.backend=? AND j.closed IS NULL AND j.component!='web')")
-                .bind(requested).fetch_one(&mut *tx).await?;
-            if draining {
-                return Err(ApiError::Conflict("backend draining for maintenance"));
+            if requested == DEFAULT && regional_only(&mut tx, channel).await? {
+                return Err(ApiError::Forbidden("choose a permitted voice region"));
             }
             if requested != DEFAULT {
                 let allowed: bool = sqlx::query_scalar(
@@ -398,38 +501,13 @@ impl Registry {
                 {
                     return Err(ApiError::Forbidden("voice region not allowed"));
                 }
-                let budget_row: Option<(f64, i64, i64, String, i64)> = sqlx::query_as(
-                    "SELECT monthly_limit_gb, hard_pct, auto_block, period_month, accumulated_bytes
-                     FROM regional_budgets WHERE backend=?",
-                )
-                .bind(requested)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some((limit_gb, hard_pct, auto_block, period, acc_bytes)) = budget_row
-                    && auto_block != 0
-                    && limit_gb > 0.0
-                    && period == crate::operations::current_month_utc(now())
-                {
-                    let used_gb = (acc_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-                    let threshold_gb = limit_gb * ((hard_pct.max(1) as f64) / 100.0);
-                    if used_gb >= threshold_gb {
-                        return Err(ApiError::Conflict("regional traffic budget reached"));
-                    }
-                }
             }
             let backend = self.backend(requested)?;
-            if backend.status != Status::Active {
-                return Err(ApiError::Conflict("media backend not accepting new rooms"));
-            }
-            if backend.id != DEFAULT {
-                let (count,): (i64,) =
-                    sqlx::query_as("SELECT COUNT(*) FROM voice_room_backends WHERE backend_id = ?")
-                        .bind(&backend.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                if count >= i64::from(backend.max_rooms) {
-                    return Err(ApiError::Conflict("media backend at room capacity"));
+            if let Some(reason) = backend.blocked(&mut tx, false).await? {
+                if !backend.healthy() {
+                    return Err(ApiError::ServiceUnavailable(reason));
                 }
+                return Err(ApiError::Conflict(reason));
             }
             // Unique incarnations prevent a delayed finish or a stale token from affecting a later room.
             let room = format!("voice-{channel}.{}", new_id());
@@ -437,6 +515,11 @@ impl Registry {
                 .bind(channel).bind(&backend.id).bind(&room).bind(now()).execute(&mut *tx).await?;
             (backend, room)
         };
+        if !backend.healthy() {
+            return Err(ApiError::ServiceUnavailable(
+                "voice region offline, retry or select another permitted region",
+            ));
+        }
         if backend.id != DEFAULT {
             backend.require_trusted(&mut tx).await?;
         }
@@ -445,7 +528,16 @@ impl Registry {
     }
 }
 
-pub async fn current<'a>(s: &'a AppState, channel: &str) -> ApiResult<(&'a Backend, String)> {
+pub async fn regional_only(conn: &mut sqlx::SqliteConnection, channel: &str) -> ApiResult<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM voice_regional_only WHERE channel_id=?)")
+            .bind(channel)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+pub async fn current(s: &AppState, channel: &str) -> ApiResult<(Backend, String)> {
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT backend_id, room_name FROM voice_room_backends WHERE channel_id = ?",
     )
@@ -508,7 +600,7 @@ async fn reap(s: &AppState) -> ApiResult<()> {
                 };
                 if backend.status == Status::Disabled || untrusted {
                     true
-                } else if let Some(client) = crate::livekit::client_for(backend) {
+                } else if let Some(client) = crate::livekit::client_for(&backend) {
                     client
                         .list_rooms(vec![room.clone()])
                         .await
@@ -533,6 +625,7 @@ async fn reap(s: &AppState) -> ApiResult<()> {
 }
 
 pub fn spawn_reaper(s: AppState) {
+    s.config.media.monitor();
     tokio::spawn(async move {
         loop {
             if let Err(e) = reap(&s).await {
@@ -545,7 +638,7 @@ pub fn spawn_reaper(s: AppState) {
 
 pub async fn evict(s: &AppState, channel: &str, user: &str) {
     match current(s, channel).await {
-        Ok((backend, room)) => crate::livekit::remove_participant(backend, &room, user).await,
+        Ok((backend, room)) => crate::livekit::remove_participant(&backend, &room, user).await,
         Err(e) => tracing::error!("failed to resolve voice eviction: {e:?}"),
     }
 }
@@ -566,7 +659,7 @@ pub async fn close_rooms(s: &AppState, rooms: Vec<(String, String, String)>) {
     let futs = rooms.into_iter().map(|(channel, id, room)| async move {
         s.hub.voice_leave_all_in_channel(&channel).await;
         if let Ok(backend) = s.config.media.backend(&id) {
-            crate::livekit::delete_room(backend, &room).await;
+            crate::livekit::delete_room(&backend, &room).await;
         }
     });
     futures_util::future::join_all(futs).await;

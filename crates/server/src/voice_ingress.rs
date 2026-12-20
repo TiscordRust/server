@@ -59,7 +59,7 @@ pub async fn handle_livekit_webhook(
         .map_err(|_| ApiError::Unauthorized)?
         .claims
         .iss;
-    let backend = s.config.media.for_issuer(&issuer)?;
+    let backend = &s.config.media.for_issuer(&issuer)?;
     let verifier = TokenVerifier::with_api_key(&backend.key, &backend.secret);
     let receiver = WebhookReceiver::new(verifier);
     let event = receiver
@@ -97,6 +97,7 @@ pub async fn handle_livekit_webhook(
         None
     };
 
+    backend.received_webhook();
     match event.event.as_str() {
         "participant_joined" => {
             if let (Some(group), Some(p)) =
