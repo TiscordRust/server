@@ -481,6 +481,7 @@ pub fn router(state: AppState) -> Router {
             "/threads/{tid}/messages",
             get(community::list_thread_messages).post(community::post_thread_message),
         )
+        .route("/channels/{id}/voice-preview", get(api::voice_preview))
         .route("/channels/{id}/voice-policy", get(api::voice_policy))
         .route("/channels/{id}/voice-token", post(api::voice_token))
         .route(
@@ -576,11 +577,10 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", public_api)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/ws", get(api::ws))
-        .layer(cors);
+        .route("/ws", get(api::ws));
     let public = if state.config.web_dir.is_empty() {
         // Keep invite and message links on the API origin usable in browsers.
-        if let Ok(origin) = std::env::var("TISCORD_WEB_ORIGIN")
+        let public = if let Ok(origin) = std::env::var("TISCORD_WEB_ORIGIN")
             && media::valid_origin(&origin, "https")
             && !state
                 .config
@@ -599,10 +599,14 @@ pub fn router(state: AppState) -> Router {
             )
         } else {
             public
-        }
+        };
+        // Ensure unmatched 404 responses (e.g. newer client calling an unknown /api route)
+        // still pass through CorsLayer so desktop WebViews see 404 instead of a network error.
+        public.fallback(|| async { axum::http::StatusCode::NOT_FOUND })
     } else {
         public.fallback_service(ServeDir::new(state.config.web_dir.clone()))
-    };
+    }
+    .layer(cors);
     // Admin console, Hub delegation, Host Agent, and Prometheus /metrics are non-browser/internal:
     // never attach CORS to them.
     Router::new()
@@ -3322,6 +3326,39 @@ mod tests {
             call(&app, "POST", &token, Some(&bob), Value::Null).await.0,
             StatusCode::OK
         );
+        api::handle_client_msg(
+            &state,
+            &bid,
+            1,
+            &json!({"t":"voice.join","d":{"channel_id":vc_id}}).to_string(),
+        )
+        .await;
+        let preview = format!("/api/channels/{vc_id}/voice-preview?guild={guild}");
+        assert_eq!(
+            call(&app, "GET", &preview, Some(&alice), Value::Null)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let invite_card = format!(
+            "/api/channels/{vc_id}/voice-preview?invite={}",
+            g["invite_code"].as_str().unwrap()
+        );
+        assert_eq!(
+            call(&app, "GET", &invite_card, Some(&bob), Value::Null)
+                .await
+                .1["name"],
+            "private-call"
+        );
+        let (status, card) = call(&app, "GET", &preview, Some(&bob), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            card["participants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "private_bob")
+        );
         let voice_access = format!("{base}/channels/{vc_id}/member-overrides/{bid}");
         let no_join = json!({"allow_perms":view, "deny_perms":roles::PERM_VOICE_CONNECT});
         assert_eq!(
@@ -3332,6 +3369,10 @@ mod tests {
         );
         assert_eq!(
             call(&app, "POST", &token, Some(&bob), Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "GET", &preview, Some(&bob), Value::Null).await.0,
             StatusCode::FORBIDDEN
         );
         call(
@@ -3372,6 +3413,7 @@ mod tests {
         let roster = format!("{path}/members");
         let preview = format!("{path}/online");
         let _ws = state.hub.register(&owner_id).await;
+        let visibility = format!("{roster}/{owner_id}/visibility");
         assert_eq!(
             call(&app, "GET", &roster, Some(&member), Value::Null)
                 .await
@@ -3394,6 +3436,44 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+        let hide = json!({"hidden":true});
+        assert_eq!(
+            call(&app, "PUT", &visibility, Some(&member), hide.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", &visibility, Some(&owner), hide).await.0,
+            StatusCode::OK
+        );
+        let visible = call(&app, "GET", &roster, Some(&member), Value::Null)
+            .await
+            .1;
+        assert_eq!(visible.as_array().unwrap().len(), 1);
+        assert_eq!(visible[0]["id"], member_id);
+        let sample = call(&app, "GET", &preview, Some(&member), Value::Null)
+            .await
+            .1;
+        assert_eq!(sample["members"], json!([]));
+        assert_eq!(
+            call(&app, "GET", &roster, Some(&owner), Value::Null)
+                .await
+                .1[0]["hidden"],
+            true
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &visibility,
+                Some(&owner),
+                json!({"hidden":false})
+            )
+            .await
+            .0,
+            StatusCode::OK
         );
         let (_, updated) = call(
             &app,

@@ -119,6 +119,10 @@ pub fn routes(s: &AppState) -> (Router<AppState>, Router<AppState>) {
             "/guilds/{id}/members/{uid}/nickname",
             put(api::set_nickname),
         )
+        .route(
+            "/guilds/{id}/members/{uid}/visibility",
+            put(api::set_member_visibility),
+        )
         .route("/guilds/{id}/members/{uid}/role", put(api::set_member_role))
         .route(
             "/guilds/{id}/members/{uid}/roles",

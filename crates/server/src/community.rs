@@ -617,7 +617,7 @@ async fn post_thread_message_inner(
     } else {
         crate::parser::ResolvedGuildMentions::default()
     };
-    let hidden: bool = sqlx::query_scalar("SELECT hide_members FROM guilds WHERE id = ?")
+    let hidden: bool = sqlx::query_scalar("SELECT hide_members OR EXISTS(SELECT 1 FROM guild_members WHERE guild_id = ?1 AND hidden) FROM guilds WHERE id = ?1")
         .bind(&guild_id)
         .fetch_optional(&s.db)
         .await

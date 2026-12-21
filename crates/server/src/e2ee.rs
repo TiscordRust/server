@@ -430,12 +430,13 @@ pub async fn request_admission(
     if !is_guild_member(&s, &guild_id, &me).await? {
         return Err(ApiError::Forbidden("not a member of this server"));
     }
-    let guild_row: Option<(String, i64)> =
-        sqlx::query_as("SELECT owner_id, is_encrypted FROM guilds WHERE id = ?")
-            .bind(&guild_id)
-            .fetch_optional(&s.db)
-            .await?;
-    let (owner_id, is_encrypted) = guild_row.ok_or(ApiError::NotFound)?;
+    let guild_row: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT owner_id, is_encrypted, e2ee_admission_mode FROM guilds WHERE id = ?",
+    )
+    .bind(&guild_id)
+    .fetch_optional(&s.db)
+    .await?;
+    let (owner_id, is_encrypted, admission_mode) = guild_row.ok_or(ApiError::NotFound)?;
     if is_encrypted == 0 {
         return Err(ApiError::BadRequest("server is not end-to-end encrypted"));
     }
@@ -451,13 +452,10 @@ pub async fn request_admission(
         return Err(ApiError::BadRequest("register your device key first"));
     }
 
-    let status = if owner_id == me {
-        "admitted"
-    } else {
-        "pending"
-    };
-    let decided_by = if owner_id == me {
-        Some(me.clone())
+    let auto_admit = owner_id == me || admission_mode == "auto";
+    let status = if auto_admit { "admitted" } else { "pending" };
+    let decided_by = if auto_admit {
+        Some(owner_id.clone())
     } else {
         None
     };
@@ -474,19 +472,45 @@ pub async fn request_admission(
     .bind(new_id())
     .bind(Option::<String>::None)
     .bind(status)
-    .bind(decided_by)
+    .bind(&decided_by)
     .bind(ts)
     .bind(ts)
     .execute(&s.db)
     .await?;
 
-    let (actual_status,): (String,) = sqlx::query_as(
+    let (mut actual_status,): (String,) = sqlx::query_as(
         "SELECT status FROM e2ee_admission_requests WHERE guild_id = ? AND device_id = ?",
     )
     .bind(&guild_id)
     .bind(b.device_id.trim())
     .fetch_one(&s.db)
     .await?;
+
+    if actual_status == "pending" && auto_admit {
+        sqlx::query(
+            "UPDATE e2ee_admission_requests SET status = 'admitted', decided_by = ?, updated_at = ?
+             WHERE guild_id = ? AND device_id = ? AND status = 'pending'",
+        )
+        .bind(&owner_id)
+        .bind(ts)
+        .bind(&guild_id)
+        .bind(b.device_id.trim())
+        .execute(&s.db)
+        .await?;
+        actual_status = "admitted".to_string();
+        crate::roles::broadcast_roster_viewers(
+            &s,
+            &guild_id,
+            Some(&me),
+            "e2ee.admission_updated",
+            &json!({
+                "guild_id": guild_id,
+                "device_id": b.device_id.trim(),
+                "status": "admitted",
+            }),
+        )
+        .await;
+    }
 
     if created.rows_affected() != 0 && actual_status == "pending" {
         crate::roles::broadcast_roster_viewers(
@@ -509,6 +533,8 @@ pub async fn request_admission(
 
 #[derive(sqlx::FromRow, Serialize)]
 pub struct GuildDeviceDirectoryRow {
+    #[serde(skip)]
+    hidden: bool,
     pub user_id: String,
     pub username: String,
     pub role: String,
@@ -538,9 +564,10 @@ pub async fn guild_e2ee_devices(
     // Encrypted channels need the authorized recipients' keys for epoch changes.
     // The unscoped device directory must follow the guild roster policy.
     let full = crate::api::can_list_members(&s, &guild_id, &me).await?;
+    let manager = crate::api::roster_manager(&s, &guild_id, &me).await?;
     let only_user = (!full && q.group_id.is_none()).then_some(me.as_str());
     let rows: Vec<GuildDeviceDirectoryRow> = sqlx::query_as(
-        "SELECT m.user_id, u.username, m.role,
+        "SELECT m.hidden, m.user_id, u.username, m.role,
                 ui.identity_pubkey, ui.fingerprint,
                 d.id AS device_id, d.label AS device_label,
                 d.sign_pubkey, d.xwing_pubkey, d.identity_sig,
@@ -570,7 +597,7 @@ pub async fn guild_e2ee_devices(
         return Ok(Json(
             recipients
                 .filter_map(|mut row| {
-                    if !full && row.user_id != me {
+                    if (!full || (row.hidden && !manager)) && row.user_id != me {
                         if row.admission_status.as_deref() != Some("admitted") {
                             return None;
                         }
@@ -583,7 +610,11 @@ pub async fn guild_e2ee_devices(
                 .collect(),
         ));
     }
-    Ok(Json(rows))
+    Ok(Json(
+        rows.into_iter()
+            .filter(|row| manager || !row.hidden || row.user_id == me)
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]

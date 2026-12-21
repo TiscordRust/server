@@ -757,6 +757,7 @@ pub struct GuildUpdateBody {
     verification_level: Option<i64>,
     invites_paused: Option<bool>,
     hide_members: Option<bool>,
+    e2ee_admission_mode: Option<String>,
 }
 
 async fn member_role(s: &AppState, guild: &str, user: &str) -> ApiResult<Option<String>> {
@@ -800,8 +801,10 @@ pub async fn create_guild(
     let invite: String = new_id().chars().filter(|c| *c != '-').take(8).collect();
     let e2ee_suite = tiscord_crypto::CIPHERSUITE_ID;
     let e2ee_admission_mode = match b.e2ee_admission_mode.as_deref() {
+        Some("admin_approve") => "admin_approve",
         Some("signed_ticket") => "signed_ticket",
-        _ => "admin_approve",
+        Some("auto") | None => "auto",
+        _ => return Err(ApiError::BadRequest("invalid e2ee_admission_mode")),
     };
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::governance::require_can_create_server_conn(&mut tx, &me).await?;
@@ -932,9 +935,23 @@ pub async fn update_guild(
         .unwrap_or(existing.verification_level)
         .clamp(0, 2);
     let invites_paused = b.invites_paused.unwrap_or(existing.invites_paused);
+    let e2ee_admission_mode = match b.e2ee_admission_mode.as_deref() {
+        Some(mode) => {
+            if me != existing.owner_id {
+                return Err(ApiError::Forbidden(
+                    "only the server owner can change E2EE device admission mode",
+                ));
+            }
+            match mode {
+                "auto" | "admin_approve" | "signed_ticket" => mode.to_string(),
+                _ => return Err(ApiError::BadRequest("invalid e2ee_admission_mode")),
+            }
+        }
+        None => existing.e2ee_admission_mode.clone(),
+    };
 
     sqlx::query(
-        "UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ?, verification_level = ?, invites_paused = ?, hide_members = COALESCE(?, hide_members) WHERE id = ?",
+        "UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ?, verification_level = ?, invites_paused = ?, hide_members = COALESCE(?, hide_members), e2ee_admission_mode = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&description)
@@ -943,9 +960,42 @@ pub async fn update_guild(
     .bind(verification_level)
     .bind(invites_paused as i64)
     .bind(b.hide_members)
+    .bind(&e2ee_admission_mode)
     .bind(&guild)
     .execute(&s.db)
     .await?;
+    if e2ee_admission_mode == "auto" && existing.e2ee_admission_mode != "auto" {
+        let pending: Vec<(String, String)> = sqlx::query_as(
+            "SELECT device_id, user_id FROM e2ee_admission_requests WHERE guild_id = ? AND status = 'pending'",
+        )
+        .bind(&guild)
+        .fetch_all(&s.db)
+        .await?;
+        if !pending.is_empty() {
+            sqlx::query(
+                "UPDATE e2ee_admission_requests SET status = 'admitted', decided_by = ?, updated_at = ? WHERE guild_id = ? AND status = 'pending'",
+            )
+            .bind(&existing.owner_id)
+            .bind(now())
+            .bind(&guild)
+            .execute(&s.db)
+            .await?;
+            for (device_id, user_id) in pending {
+                crate::roles::broadcast_roster_viewers(
+                    &s,
+                    &guild,
+                    Some(&user_id),
+                    "e2ee.admission_updated",
+                    &json!({
+                        "guild_id": guild,
+                        "device_id": device_id,
+                        "status": "admitted",
+                    }),
+                )
+                .await;
+            }
+        }
+    }
     let g = fetch_guild(&s, &guild).await?;
     crate::roles::log_audit(&s, &guild, &me, "guild.updated", Some(&guild), &g.name).await;
     broadcast_guild(&s, &guild, "guild.updated", &g.clone().for_broadcast()).await;
@@ -1804,6 +1854,7 @@ pub async fn reorder_channels(
 
 #[derive(sqlx::FromRow)]
 struct MemberRow {
+    hidden: bool,
     nickname: Option<String>,
     guild_avatar_key: Option<String>,
     id: String,
@@ -1887,6 +1938,57 @@ pub(crate) async fn can_list_members(s: &AppState, guild: &str, me: &str) -> Api
     ))
 }
 
+#[derive(Deserialize)]
+pub struct VisibilityBody {
+    hidden: bool,
+}
+
+pub async fn set_member_visibility(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path((guild, target)): Path<(String, String)>,
+    Json(body): Json<VisibilityBody>,
+) -> ApiResult<Json<Value>> {
+    use crate::roles;
+    roles::require_perm(
+        &s,
+        &guild,
+        &me,
+        roles::PERM_MANAGE_SERVER,
+        "Manage Server required",
+    )
+    .await?;
+    if !roles::can_act_on(&s, &guild, &me, &target).await? {
+        return Err(ApiError::Forbidden(
+            "cannot change this member's visibility",
+        ));
+    }
+    let result =
+        sqlx::query("UPDATE guild_members SET hidden = ? WHERE guild_id = ? AND user_id = ?")
+            .bind(body.hidden)
+            .bind(&guild)
+            .bind(&target)
+            .execute(&s.db)
+            .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    broadcast_guild(
+        &s,
+        &guild,
+        "guild.roster_changed",
+        &json!({"guild_id":guild}),
+    )
+    .await;
+    Ok(Json(json!({"hidden":body.hidden})))
+}
+
+pub(crate) async fn roster_manager(s: &AppState, guild: &str, me: &str) -> ApiResult<bool> {
+    Ok(crate::roles::effective_permissions(s, guild, me)
+        .await?
+        .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_MANAGE_SERVER)))
+}
+
 pub async fn list_members(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -1894,16 +1996,19 @@ pub async fn list_members(
     Query(page): Query<crate::pagination::CursorQuery>,
 ) -> ApiResult<Json<Value>> {
     let full = can_list_members(&s, &guild, &me).await?;
+    let manager = roster_manager(&s, &guild, &me).await?;
     let only_user = (!full).then_some(me.as_str());
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, m.nickname, m.avatar_key AS guild_avatar_key, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
+        "SELECT m.hidden, u.id, u.username, m.nickname, m.avatar_key AS guild_avatar_key, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
                 u.presence_status, m.joined_at, m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
-         WHERE m.guild_id = ? AND (?2 IS NULL OR m.user_id = ?2)
+         WHERE m.guild_id = ? AND (?2 IS NULL OR m.user_id = ?2) AND (?3 OR NOT m.hidden OR m.user_id = ?4)
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
     )
     .bind(&guild)
     .bind(only_user)
+    .bind(manager)
+    .bind(&me)
     .fetch_all(&s.db)
     .await?;
     let (default_perms, mut role_tags, extra_perms) =
@@ -1938,6 +2043,7 @@ pub async fn list_members(
             "id": m.id,
             "username": m.username,
             "nickname": m.nickname,
+            "hidden": m.hidden && manager,
             "is_bot": m.is_bot != 0,
             "role": m.role,
             "roles": roles,
@@ -2169,12 +2275,14 @@ pub async fn online_summary(
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let full = can_list_members(&s, &guild, &me).await?;
+    let manager = roster_manager(&s, &guild, &me).await?;
     let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
         "SELECT u.id, u.username, u.avatar_updated_at, u.presence_status
          FROM guild_members m JOIN users u ON u.id = m.user_id
-         WHERE m.guild_id = ? ORDER BY u.username COLLATE NOCASE",
+         WHERE m.guild_id = ? AND (? OR NOT m.hidden) ORDER BY u.username COLLATE NOCASE",
     )
     .bind(&guild)
+    .bind(manager)
     .fetch_all(&s.db)
     .await?;
     let mut sample = Vec::new();
@@ -3030,7 +3138,7 @@ pub(crate) async fn broadcast_new_message(
     msg: &MessageOut,
     mentions: &crate::parser::ResolvedGuildMentions,
 ) {
-    let hidden: bool = sqlx::query_scalar("SELECT hide_members FROM guilds WHERE id = ?")
+    let hidden: bool = sqlx::query_scalar("SELECT hide_members OR EXISTS(SELECT 1 FROM guild_members WHERE guild_id = ?1 AND hidden) FROM guilds WHERE id = ?1")
         .bind(guild)
         .fetch_optional(&s.db)
         .await
@@ -3326,6 +3434,57 @@ pub(crate) async fn delete_inner(
 }
 
 // ---------- voice ----------
+
+#[derive(Deserialize)]
+pub struct VoicePreviewQuery {
+    guild: Option<String>,
+    invite: Option<String>,
+}
+
+pub async fn voice_preview(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(channel): Path<String>,
+    Query(query): Query<VoicePreviewQuery>,
+) -> ApiResult<Json<Value>> {
+    use crate::roles;
+    let c = channel_row_info(&s, &channel, &me).await?;
+    let guild = match (query.guild, query.invite) {
+        (Some(id), None) => id,
+        (None, Some(code)) => resolve_invite(&s, &me, &code).await?.0.id,
+        _ => return Err(ApiError::NotFound),
+    };
+    if c.kind != "voice" || c.guild_id != guild {
+        return Err(ApiError::NotFound);
+    }
+    let perms = roles::require_channel_perm(
+        &s,
+        &guild,
+        &channel,
+        &me,
+        roles::PERM_VIEW_CHANNEL | roles::PERM_VOICE_CONNECT,
+        "voice access required",
+    )
+    .await?;
+    let locked = c.password_hash.is_some()
+        && !roles::has_perm(perms, roles::PERM_MANAGE_CHANNELS)
+        && !s.hub.has_voice_pass(&me, &channel, now()).await;
+    let participants = if locked {
+        None
+    } else {
+        Some(
+            s.hub
+                .voice_in_channel(&channel)
+                .await
+                .into_iter()
+                .map(|p| p.username)
+                .collect::<Vec<_>>(),
+        )
+    };
+    Ok(Json(
+        json!({"guild":guild,"name":c.name,"participants":participants}),
+    ))
+}
 
 pub async fn voice_policy(
     State(s): State<AppState>,
@@ -3942,7 +4101,7 @@ pub(crate) async fn broadcast_presence_status(s: &AppState, user_id: &str) {
          SELECT m2.user_id AS uid FROM guild_members m1
          JOIN guilds g ON g.id = m1.guild_id
          JOIN guild_members m2 ON m2.guild_id = m1.guild_id
-         WHERE m1.user_id = ?1 AND m2.user_id != ?1 AND g.hide_members = 0",
+         WHERE m1.user_id = ?1 AND m2.user_id != ?1 AND g.hide_members = 0 AND NOT m1.hidden",
     )
     .bind(user_id)
     .fetch_all(&s.db)
@@ -3952,7 +4111,7 @@ pub(crate) async fn broadcast_presence_status(s: &AppState, user_id: &str) {
     let hidden_guilds: Vec<(String,)> = sqlx::query_as(
         "SELECT gm.guild_id FROM guild_members gm
          JOIN guilds g ON g.id = gm.guild_id
-         WHERE gm.user_id = ? AND g.hide_members = 1",
+         WHERE gm.user_id = ? AND (g.hide_members = 1 OR gm.hidden)",
     )
     .bind(user_id)
     .fetch_all(&s.db)

@@ -358,10 +358,13 @@ pub async fn list_overrides(
          FROM channel_overrides WHERE channel_id = ?1
          UNION ALL
          SELECT channel_id, NULL, user_id, allow_perms, deny_perms
-         FROM channel_member_overrides WHERE channel_id = ?1 AND ?2",
+         FROM channel_member_overrides WHERE channel_id = ?1 AND ?2
+         AND (?3 OR NOT EXISTS(SELECT 1 FROM guild_members m WHERE m.guild_id = ?4 AND m.user_id = channel_member_overrides.user_id AND m.hidden))",
     )
     .bind(&channel_id)
     .bind(full)
+    .bind(crate::api::roster_manager(&s, &guild, &me).await?)
+    .bind(&guild)
     .fetch_all(&s.db)
     .await?;
     Ok(Json(rows))

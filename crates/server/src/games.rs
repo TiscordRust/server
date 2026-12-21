@@ -444,7 +444,7 @@ pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&G
          SELECT m2.user_id AS uid FROM guild_members m1
          JOIN guilds g ON g.id = m1.guild_id
          JOIN guild_members m2 ON m2.guild_id = m1.guild_id
-         WHERE m1.user_id = ?1 AND g.hide_members = 0",
+         WHERE m1.user_id = ?1 AND g.hide_members = 0 AND NOT m1.hidden",
     )
     .bind(user_id)
     .fetch_all(&s.db)
@@ -454,7 +454,7 @@ pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&G
     let hidden_guilds: Vec<(String,)> = sqlx::query_as(
         "SELECT gm.guild_id FROM guild_members gm
          JOIN guilds g ON g.id = gm.guild_id
-         WHERE gm.user_id = ? AND g.hide_members = 1",
+         WHERE gm.user_id = ? AND (g.hide_members = 1 OR gm.hidden)",
     )
     .bind(user_id)
     .fetch_all(&s.db)

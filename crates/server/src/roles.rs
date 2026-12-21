@@ -649,13 +649,17 @@ pub(crate) async fn broadcast_roster_viewers<T: Serialize>(
     kind: &str,
     data: &T,
 ) {
-    let hidden: bool = sqlx::query_scalar("SELECT hide_members FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&s.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+    let hidden: bool = sqlx::query_scalar(
+        "SELECT hide_members OR EXISTS(SELECT 1 FROM guild_members
+        WHERE guild_id = ?1 AND user_id = ?2 AND hidden) FROM guilds WHERE id = ?1",
+    )
+    .bind(guild_id)
+    .bind(subject_uid)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(true);
     if !hidden {
         broadcast_guild_event(s, guild_id, kind, data).await;
         return;
