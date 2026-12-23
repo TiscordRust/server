@@ -148,6 +148,8 @@ pub struct VerifyKeyAuthBody {
     pub signature: String,
     #[serde(default)]
     pub preferred_username: Option<String>,
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -311,9 +313,90 @@ pub async fn link_identity(
                 json!({ "linked": true, "identity_pubkey": norm_pk, "fingerprint": fp }),
             ));
         }
-        return Err(ApiError::Conflict(
-            "account already has a different cryptographic identity linked",
-        ));
+        if !b.replace {
+            return Err(ApiError::Conflict(
+                "account already has a different cryptographic identity linked",
+            ));
+        }
+
+        let owner_of_new: Option<(String,)> =
+            sqlx::query_as("SELECT user_id FROM user_identities WHERE identity_pubkey = ?")
+                .bind(&norm_pk)
+                .fetch_optional(&s.db)
+                .await?;
+        if let Some((other_uid,)) = owner_of_new
+            && other_uid != me
+        {
+            return Err(ApiError::Conflict(
+                "this cryptographic identity is already linked to another user",
+            ));
+        }
+
+        let ts = now();
+        let mut tx = s.db.begin().await?;
+        let revoked_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM user_devices WHERE user_id = ? AND revoked_at IS NULL")
+                .bind(&me)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query(
+            "UPDATE user_devices SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .bind(ts)
+        .bind(&me)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE user_identities SET identity_pubkey = ?, fingerprint = ?, created_at = ? WHERE user_id = ?",
+        )
+        .bind(&norm_pk)
+        .bind(&fp)
+        .bind(ts)
+        .bind(&me)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(de) if de.is_unique_violation() => ApiError::Conflict(
+                "this cryptographic identity is already linked to another user",
+            ),
+            other => other.into(),
+        })?;
+        // Remove any stale encrypted vault belonging to the previous identity.
+        sqlx::query("DELETE FROM user_key_backups WHERE user_id = ?")
+            .bind(&me)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        if !revoked_ids.is_empty() {
+            let guilds: Vec<(String,)> = sqlx::query_as(
+                "SELECT g.id FROM guilds g
+                 JOIN guild_members m ON m.guild_id = g.id
+                 WHERE m.user_id = ? AND g.is_encrypted = 1",
+            )
+            .bind(&me)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+            for (gid,) in guilds {
+                for (did,) in &revoked_ids {
+                    crate::roles::broadcast_guild_event(
+                        &s,
+                        &gid,
+                        "e2ee.device_revoked",
+                        &json!({ "guild_id": gid, "user_id": me, "device_id": did }),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        return Ok(Json(json!({
+            "linked": true,
+            "replaced": true,
+            "identity_pubkey": norm_pk,
+            "fingerprint": fp,
+        })));
     }
 
     let res = sqlx::query(

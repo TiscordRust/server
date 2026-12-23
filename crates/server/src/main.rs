@@ -6010,6 +6010,110 @@ mod tests {
             serde_json::from_str(got["kdf_params"].as_str().unwrap()).unwrap();
         let plain = decrypt_recovery_vault("recovery-passphrase-2026", &restored).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), secret_payload);
+
+        // 6. Replacing a linked identity revokes old devices and clears stale vaults, while default link rejects overwrite.
+        let dev_sign = generate_identity_keypair().unwrap();
+        let dev_xw = tiscord_crypto::generate_xwing_keypair().unwrap();
+        let bind_msg = tiscord_crypto::device_binding_message(
+            &pw_uid,
+            "dev-old-1",
+            &dev_sign.public_b64,
+            &dev_xw.public_b64,
+        );
+        let bind_sig = ed25519_sign(&kp_link.secret_b64, bind_msg.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/e2ee/devices",
+            Some(&pw_tok),
+            json!({
+                "device_id": "dev-old-1",
+                "label": "Old Device",
+                "sign_pubkey": dev_sign.public_b64,
+                "xwing_pubkey": dev_xw.public_b64,
+                "identity_sig": bind_sig,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let kp_replace = generate_identity_keypair().unwrap();
+        let (_, ch_r1) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_replace.public_b64, "host": "https://iran.tiscord.local" }),
+        )
+        .await;
+        let msg_r1 = auth_challenge_message(
+            ch_r1["node_id"].as_str().unwrap(),
+            &format!("{}\nlink:{pw_uid}", ch_r1["host"].as_str().unwrap()),
+            ch_r1["nonce"].as_str().unwrap(),
+            ch_r1["expires_at"].as_i64().unwrap(),
+        );
+        let sig_r1 = ed25519_sign(&kp_replace.secret_b64, msg_r1.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/link",
+            Some(&pw_tok),
+            json!({
+                "identity_pubkey": kp_replace.public_b64,
+                "nonce": ch_r1["nonce"],
+                "signature": sig_r1,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let (_, ch_r2) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_replace.public_b64, "host": "https://iran.tiscord.local" }),
+        )
+        .await;
+        let msg_r2 = auth_challenge_message(
+            ch_r2["node_id"].as_str().unwrap(),
+            &format!("{}\nlink:{pw_uid}", ch_r2["host"].as_str().unwrap()),
+            ch_r2["nonce"].as_str().unwrap(),
+            ch_r2["expires_at"].as_i64().unwrap(),
+        );
+        let sig_r2 = ed25519_sign(&kp_replace.secret_b64, msg_r2.as_bytes()).unwrap();
+        let (st, replaced) = call(
+            &app,
+            "POST",
+            "/api/auth/key/link",
+            Some(&pw_tok),
+            json!({
+                "identity_pubkey": kp_replace.public_b64,
+                "nonce": ch_r2["nonce"],
+                "signature": sig_r2,
+                "replace": true,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{replaced}");
+        assert_eq!(replaced["replaced"], true);
+
+        let (st, devs) = call(
+            &app,
+            "GET",
+            &format!("/api/e2ee/users/{pw_uid}/devices"),
+            Some(&pw_tok),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(devs["identity_pubkey"], kp_replace.public_b64);
+        assert_eq!(devs["devices"].as_array().unwrap().len(), 0);
+
+        let (st, vault_after) =
+            call(&app, "GET", "/api/me/vault", Some(&pw_tok), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(vault_after["exists"], false);
     }
 
     #[tokio::test]
