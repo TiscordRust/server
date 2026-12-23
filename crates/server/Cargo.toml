@@ -17,7 +17,7 @@ kamadak-exif = "0.6"
 livekit-api = { version = "0.12", default-features = false, features = ["access-token", "services", "webhooks", "rustls-tls-webpki-roots"] }
 logos = "0.15"
 prost = "0.14"
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 password-hash = "0.6.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "socks"] }
 rmp-serde = "1.3"
