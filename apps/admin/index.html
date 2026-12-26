@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,7 +11,10 @@
   <section id="login">
     <div class="login-brand">
       <div class="brand"><b>T</b><span>Tiscord</span></div>
-      <span class="badge indigo">Superadmin Console</span>
+      <div class="controls-strip">
+        <span class="badge indigo">Superadmin Console</span>
+        <button id="lang-login" class="secondary btn-sm" type="button">فارسی</button>
+      </div>
     </div>
     <h1>Server Administration</h1>
     <p class="subtitle">Manage runtime configuration, music &amp; bots, hubs, nodes, and security policies for this Linux host.</p>
@@ -71,7 +74,9 @@
           <h1 id="title"></h1>
         </div>
         <div class="topbar-actions">
+          <button id="auto-refresh" class="secondary btn-sm" type="button">Live: Off</button>
           <button id="refresh" class="secondary btn-sm" type="button">Refresh</button>
+          <button id="lang-toggle" class="secondary btn-sm" type="button">فارسی</button>
         </div>
       </header>
       <main>

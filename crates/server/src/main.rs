@@ -65,7 +65,9 @@ use axum::{
     middleware,
     routing::{delete, get, patch, post, put},
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::ServeDir,
@@ -233,6 +235,7 @@ pub fn router(state: AppState) -> Router {
     let public_api = Router::new()
         .route("/openapi.json", get(openapi::openapi_json))
         .route("/docs", get(openapi::swagger_docs_html))
+        .route("/docs/app.js", get(openapi::swagger_docs_js))
         .route(
             "/peers/exchange",
             post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)),
@@ -627,7 +630,10 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
     let opts = SqliteConnectOptions::from_str(url)?
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-32000");
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
         .connect_with(opts)
