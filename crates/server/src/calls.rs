@@ -156,6 +156,8 @@ pub async fn respond_call(
     if updated.rows_affected() == 0 {
         return Err(ApiError::Conflict("call is no longer ringing"));
     }
+    // Other signed-in devices should stop ringing without reporting a missed call.
+    s.hub.send(&me, "call.responded", json!({ "id": id })).await;
     if !b.accept {
         s.hub
             .send(&row.caller_id, "call.declined", json!({ "id": id }))

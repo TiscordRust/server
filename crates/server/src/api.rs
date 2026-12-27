@@ -2376,6 +2376,44 @@ fn validate_stream_thumbnail_data_url(raw: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+// Push previews under the same channel and password checks as the HTTP snapshot.
+async fn broadcast_voice_status(
+    s: &AppState,
+    guild_id: &str,
+    snap: &crate::hub::VoiceChannelStatus,
+) {
+    use crate::roles::{GuildPermCache, PERM_MANAGE_CHANNELS, PERM_VIEW_CHANNEL, has_perm};
+    let id = &snap.channel_id;
+    let Ok(locked) = sqlx::query_scalar::<_, bool>(
+        "SELECT password_hash IS NOT NULL FROM channels WHERE id = ? AND guild_id = ?",
+    )
+    .bind(id)
+    .bind(guild_id)
+    .fetch_one(&s.db)
+    .await
+    else {
+        return;
+    };
+    let Ok(cache) = GuildPermCache::load(s, guild_id, Some(id)).await else {
+        return;
+    };
+    for uid in cache.member_ids() {
+        let Some(perms) = cache.channel_perms(uid, id) else {
+            continue;
+        };
+        if !has_perm(perms, PERM_VIEW_CHANNEL) || !s.hub.is_connected(uid).await {
+            continue;
+        }
+        if locked
+            && !has_perm(perms, PERM_MANAGE_CHANNELS)
+            && !s.hub.has_voice_pass(uid, id, now()).await
+        {
+            continue;
+        }
+        s.hub.send(uid, "voice.channel_status", snap).await;
+    }
+}
+
 /// V07: Returns voice channel status and pre-Watch stream thumbnails strictly for authorized viewers.
 pub async fn get_voice_channel_status(
     State(s): State<AppState>,
@@ -2483,14 +2521,7 @@ pub async fn set_voice_channel_status(
     }
 
     let snapshot = s.hub.get_voice_channel_status(&channel_id).await;
-    crate::roles::broadcast_channel_viewers(
-        &s,
-        &c.guild_id,
-        &channel_id,
-        "voice.channel_status",
-        &snapshot,
-    )
-    .await;
+    broadcast_voice_status(&s, &c.guild_id, &snapshot).await;
     Ok(Json(snapshot))
 }
 
@@ -3469,21 +3500,19 @@ pub async fn voice_preview(
     let locked = c.password_hash.is_some()
         && !roles::has_perm(perms, roles::PERM_MANAGE_CHANNELS)
         && !s.hub.has_voice_pass(&me, &channel, now()).await;
-    let participants = if locked {
+    let members = if locked {
         None
     } else {
-        Some(
-            s.hub
-                .voice_in_channel(&channel)
-                .await
-                .into_iter()
-                .map(|p| p.username)
-                .collect::<Vec<_>>(),
-        )
+        Some(s.hub.voice_in_channel(&channel).await)
     };
-    Ok(Json(
-        json!({"guild":guild,"name":c.name,"participants":participants}),
-    ))
+    // Retain the names array for clients that predate the roster preview.
+    let participants = members
+        .as_ref()
+        .map(|rows| rows.iter().map(|p| &p.username).collect::<Vec<_>>());
+    Ok(Json(json!({
+        "guild": guild, "name": c.name, "user_limit": c.user_limit,
+        "participants": participants, "members": members
+    })))
 }
 
 pub async fn voice_policy(
@@ -4302,14 +4331,7 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
                         .hub
                         .set_stream_thumbnail(&updated.channel_id, user, None)
                         .await;
-                    crate::roles::broadcast_channel_viewers(
-                        s,
-                        &updated.guild_id,
-                        &updated.channel_id,
-                        "voice.channel_status",
-                        &snap,
-                    )
-                    .await;
+                    broadcast_voice_status(s, &updated.guild_id, &snap).await;
                 }
                 broadcast_voice(s, &updated.guild_id.clone(), &updated, true).await;
             }
@@ -4317,14 +4339,7 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
         "voice.leave" => {
             if let Some(old) = s.hub.voice_leave(user, Some(socket_id)).await {
                 let snap = s.hub.get_voice_channel_status(&old.channel_id).await;
-                crate::roles::broadcast_channel_viewers(
-                    s,
-                    &old.guild_id,
-                    &old.channel_id,
-                    "voice.channel_status",
-                    &snap,
-                )
-                .await;
+                broadcast_voice_status(s, &old.guild_id, &snap).await;
                 broadcast_voice(s, &old.guild_id.clone(), &old, false).await;
             }
         }
@@ -4435,6 +4450,10 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
                                 user,
                                 crate::hub::GameActivity {
                                     game_id: gid.to_string(),
+                                    detail: crate::games::activity_detail(
+                                        gid,
+                                        msg.d.get("detail").and_then(Value::as_str),
+                                    ),
                                     name,
                                     started_at: now(),
                                     socket: socket_id,
@@ -4780,14 +4799,7 @@ async fn handle_socket(
     // A dropped connection leaves the voice channel.
     if let Some(old) = s.hub.voice_leave(&user, Some(socket_id)).await {
         let snap = s.hub.get_voice_channel_status(&old.channel_id).await;
-        crate::roles::broadcast_channel_viewers(
-            &s,
-            &old.guild_id,
-            &old.channel_id,
-            "voice.channel_status",
-            &snap,
-        )
-        .await;
+        broadcast_voice_status(&s, &old.guild_id, &snap).await;
         broadcast_voice(&s, &old.guild_id.clone(), &old, false).await;
     }
     // If the user now has no active connections, broadcast offline presence, clear activity/rich presence/whisper, and end open sessions/calls.

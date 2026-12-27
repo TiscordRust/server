@@ -3359,6 +3359,9 @@ mod tests {
                 .iter()
                 .any(|name| name == "private_bob")
         );
+        assert_eq!(card["members"][0]["user_id"], bid);
+        assert!(card["members"][0].get("socket").is_none());
+        assert_eq!(card["user_limit"], 0);
         let voice_access = format!("{base}/channels/{vc_id}/member-overrides/{bid}");
         let no_join = json!({"allow_perms":view, "deny_perms":roles::PERM_VOICE_CONNECT});
         assert_eq!(
@@ -3736,15 +3739,36 @@ mod tests {
             &state,
             &ida,
             1,
-            &json!({"t": "activity.update", "d": {"game_id": "valorant"}}).to_string(),
+            &json!({"t": "activity.update", "d": {"game_id": "valorant", "detail": "In lobby"}})
+                .to_string(),
         )
         .await;
         let evt: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
         assert_eq!(evt["t"], "activity.update");
         assert_eq!(evt["d"]["activity"]["game_id"], "valorant");
         assert_eq!(evt["d"]["activity"]["name"], "VALORANT");
+        assert_eq!(evt["d"]["activity"]["detail"], "In lobby");
         let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
         assert_eq!(friends["friends"][0]["activity"]["game_id"], "valorant");
+        assert_eq!(friends["friends"][0]["activity"]["detail"], "In lobby");
+        for detail in [json!("In a match"), json!(null), json!("private.ts")] {
+            api::handle_client_msg(
+                &state,
+                &ida,
+                1,
+                &json!({"t":"activity.update","d":{"game_id":"valorant","detail":detail}})
+                    .to_string(),
+            )
+            .await;
+            let update: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
+            let act = &update["d"]["activity"];
+            assert_eq!(act["started_at"], evt["d"]["activity"]["started_at"]);
+            if detail == "In a match" {
+                assert_eq!(act["detail"], detail);
+            } else {
+                assert!(act.get("detail").is_none());
+            }
+        }
 
         // 1-on-1 DM Call lifecycle: start -> token blocked while ringing -> accept -> token works -> end
         let (st, c) = call(
@@ -4456,6 +4480,7 @@ mod tests {
             crate::hub::GameActivity {
                 game_id: "private".into(),
                 name: "Private Game".into(),
+                detail: None,
                 started_at: 1,
                 socket: 0,
             },
@@ -11427,6 +11452,48 @@ mod tests {
         .await;
         assert_eq!(st_bad, StatusCode::BAD_REQUEST);
         assert_eq!(bad_body["code"], "BAD_REQUEST");
+
+        // Pushes must respect the same password gate as the initial preview request.
+        let (joined, _) = call(
+            &app,
+            "POST",
+            "/api/guilds/join",
+            Some(&t_outsider),
+            json!({"code": g["invite_code"]}),
+        )
+        .await;
+        assert_eq!(joined, StatusCode::OK);
+        let viewer = out_reg["user"]["id"].as_str().unwrap();
+        sqlx::query("UPDATE channels SET password_hash = 'locked' WHERE id = ?")
+            .bind(&voice_cid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let mut events = state.hub.register(viewer).await;
+        for allowed in [false, true] {
+            if allowed {
+                state
+                    .hub
+                    .record_voice_pass(viewer, &voice_cid, now() + 60)
+                    .await;
+            }
+            let (st, _) = call(
+                &app,
+                "PUT",
+                &format!("/api/v1/channels/{voice_cid}/voice-status"),
+                Some(&t_owner),
+                json!({"thumbnail": tiny_jpeg}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let mut received = false;
+            while let Ok(event) = events.try_recv() {
+                if event.contains("voice.channel_status") && event.contains(tiny_jpeg) {
+                    received = true;
+                }
+            }
+            assert_eq!(received, allowed);
+        }
 
         // Leaving voice clears the caller's pre-Watch thumbnail automatically.
         state.hub.voice_leave(&owner_id, Some(42)).await;

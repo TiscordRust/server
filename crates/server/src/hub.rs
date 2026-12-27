@@ -68,6 +68,8 @@ pub struct VoiceState {
 pub struct GameActivity {
     pub game_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub started_at: i64,
     #[serde(skip)]
     pub socket: u64,
