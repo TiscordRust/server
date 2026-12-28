@@ -437,6 +437,56 @@ pub async fn lookup_game_name(s: &AppState, game_id: &str) -> ApiResult<Option<S
     Ok(row.map(|(n,)| n))
 }
 
+/// Only public activity labels can travel through presence. Never relay arbitrary
+/// window titles, filenames or other free text from a desktop client.
+pub fn activity_detail(game_id: &str, detail: Option<&str>) -> Option<String> {
+    let value = detail?;
+    let allowed = if game_id == "vscode" {
+        matches!(
+            value,
+            "TypeScript"
+                | "JavaScript"
+                | "Python"
+                | "Rust"
+                | "Go"
+                | "C"
+                | "C++"
+                | "C#"
+                | "Java"
+                | "Kotlin"
+                | "Swift"
+                | "Dart"
+                | "PHP"
+                | "Ruby"
+                | "Lua"
+                | "HTML"
+                | "CSS"
+                | "Vue"
+                | "Svelte"
+                | "SQL"
+                | "JSON"
+                | "Markdown"
+                | "YAML"
+                | "Shell"
+                | "PowerShell"
+        )
+    } else {
+        matches!(
+            value,
+            "In lobby"
+                | "In a match"
+                | "Matchmaking"
+                | "In the menu"
+                | "Spectating"
+                | "In client"
+                | "Singleplayer"
+                | "Multiplayer"
+                | "Practicing"
+        )
+    };
+    allowed.then(|| value.to_owned())
+}
+
 pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&GameActivity>) {
     let peers: Vec<(String,)> = sqlx::query_as(
         "SELECT friend_id AS uid FROM friendships WHERE owner_id = ?1 AND status = 'accepted'
