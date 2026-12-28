@@ -4,6 +4,15 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-28 (Stable)
+
+### Added
+- Permission-aware live previews, activity details and call synchronisation.
+- Upgraded superadmin console UX, interactive API docs and tuned SQLite WAL.
+
+### Changed
+- Dependency updates: livekit-api 0.12.3, uuid 1.30, tokio-tungstenite 0.30, infer 0.22, logos 0.16, and Docker/GitHub Actions bumps.
+
 ## [0.4.16] - 2026-12-19 (Server)
 
 ### Added
