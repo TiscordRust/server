@@ -4,6 +4,11 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-29 (Stable)
+
+### Changed
+- Updated admin console and onboarding guidance for managed music bot pairing and platform-specific desktop packages.
+
 ## [0.5.5] - 2026-12-28 (Stable)
 
 ### Added
