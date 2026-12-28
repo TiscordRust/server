@@ -1,11 +1,208 @@
 const $ = selector => document.querySelector(selector);
 const nav = [...document.querySelectorAll("nav a")];
 const content = $("#content");
-let session, data, expiry, noticeTimer, busy = false, renderSeq = 0;
+const LANG_KEY = "tiscord.admin.lang";
+const LIVE_KEY = "tiscord.admin.live";
+// Do not rebuild editable forms or clear audit filters in the background.
+const LIVE_VIEWS = new Set(["overview"]);
+const UI_TEXT = {
+  en: {
+    langBtn: "فارسی",
+    liveOn: "Live: 10s",
+    liveOff: "Live: Off",
+    refresh: "Refresh",
+    logout: "Sign out",
+    confirmTitle: "Confirm action",
+    confirmBtn: "Confirm",
+    cancelBtn: "Cancel",
+    loginHeading: "Server Administration",
+    loginSub: "Manage runtime configuration, music & bots, hubs, nodes, and security policies for this Linux host.",
+    loginBtn: "Sign in to Console",
+    groups: ["Server", "Music & Bots", "Governance", "Infrastructure", "Security"],
+    nav: {
+      "#overview": "Overview",
+      "#config": "Environment & .env",
+      "#music": "Music & Bot Studio",
+      "#hub": "Primary Hub",
+      "#policy": "Instance Policy",
+      "#roles": "Role Quotas",
+      "#nodes": "Nodes & Voice",
+      "#updates": "Host Updates",
+      "#recovery": "Recovery & Budgets",
+      "#access": "Access & 2FA",
+      "#history": "Activity & Audit",
+    },
+  },
+  fa: {
+    langBtn: "English",
+    liveOn: "زنده: ۱۰ ثانیه",
+    liveOff: "زنده: خاموش",
+    refresh: "بروزرسانی",
+    logout: "خروج",
+    confirmTitle: "تأیید عملیات",
+    confirmBtn: "تأیید",
+    cancelBtn: "انصراف",
+    loginHeading: "مدیریت سرور",
+    loginSub: "پیکربندی زنده، موزیک و ربات‌ها، هاب اصلی، نودها و سیاست‌های امنیتی این سرور.",
+    loginBtn: "ورود به کنسول",
+    groups: ["سرور", "موزیک و ربات‌ها", "سیاست‌گذاری", "زیرساخت", "امنیت"],
+    nav: {
+      "#overview": "نمای کلی",
+      "#config": "تنظیمات و .env",
+      "#music": "استودیو موزیک و ربات",
+      "#hub": "هاب اصلی",
+      "#policy": "سیاست‌های نمونه",
+      "#roles": "سهمیه نقش‌ها",
+      "#nodes": "نودها و صوت",
+      "#updates": "بروزرسانی میزبان",
+      "#recovery": "بازیابی و بودجه",
+      "#access": "دسترسی و 2FA",
+      "#history": "فعالیت و ممیزی",
+    },
+  },
+};
+
+let session, data, expiry, noticeTimer, liveTimer, busy = false, renderSeq = 0;
+let lang = preference(LANG_KEY) === "fa" ? "fa" : "en";
+let liveRefresh = preference(LIVE_KEY) === "1";
+let cancelConfirmation = null;
+function preference(key, value) {
+  try {
+    if (value !== undefined) localStorage.setItem(key, value);
+    return localStorage.getItem(key);
+  } catch { return null; }
+}
 let configTab = "all";
 let configQuery = "";
 let selectedMusicGuildId = null;
 let hubSection = "General";
+
+function tr(key) {
+  return (UI_TEXT[lang] && UI_TEXT[lang][key]) || UI_TEXT.en[key] || key;
+}
+
+function applyLocale() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+  const langBtn = $("#lang-toggle");
+  const langLogin = $("#lang-login");
+  if (langBtn) langBtn.textContent = tr("langBtn");
+  if (langLogin) langLogin.textContent = tr("langBtn");
+  const refBtn = $("#refresh");
+  if (refBtn) refBtn.textContent = tr("refresh");
+  const outBtn = $("#logout");
+  if (outBtn) outBtn.textContent = tr("logout");
+  const lh = $("#login h1");
+  if (lh) lh.textContent = tr("loginHeading");
+  const ls = $("#login .subtitle");
+  if (ls) ls.textContent = tr("loginSub");
+  const lb = $("#password button[type=submit]");
+  if (lb) lb.textContent = tr("loginBtn");
+  const groups = [...document.querySelectorAll("nav .nav-group")];
+  const groupLabels = tr("groups");
+  groups.forEach((g, i) => { if (groupLabels[i]) g.textContent = groupLabels[i]; });
+  const navMap = tr("nav");
+  for (const a of nav) {
+    const span = a.querySelector("span");
+    if (span && navMap[a.hash]) span.textContent = navMap[a.hash];
+  }
+  updateLiveButton();
+  const current = nav.find(a => a.hash === location.hash) || nav[0];
+  if (current && $("#title") && !$("#panel").hidden) $("#title").textContent = current.textContent.trim();
+}
+
+function updateLiveButton() {
+  const btn = $("#auto-refresh");
+  if (!btn) return;
+  btn.title = lang === "fa" ? "فقط نمای کلی" : "Auto-refresh the overview only";
+  btn.textContent = liveRefresh ? tr("liveOn") : tr("liveOff");
+  btn.className = liveRefresh ? "ok-btn btn-sm" : "secondary btn-sm";
+}
+
+function stopLiveRefresh() {
+  if (liveTimer) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+
+function startLiveRefresh() {
+  stopLiveRefresh();
+  if (!liveRefresh || !session) return;
+  liveTimer = setInterval(() => {
+    if (!session || busy || cancelConfirmation || document.hidden || content.querySelector("details[open]")) return;
+    const active = document.activeElement;
+    if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    const view = (nav.find(a => a.hash === location.hash) || nav[0])?.hash.slice(1) || "overview";
+    if (!LIVE_VIEWS.has(view)) return;
+    void run(() => refresh(renderSeq));
+  }, 10000);
+}
+
+function confirmDialog(message, opts = {}) {
+  const { title = tr("confirmTitle"), confirmLabel = tr("confirmBtn"), danger = true } = opts;
+  return new Promise(resolve => {
+    if (cancelConfirmation) return resolve(false);
+    const previous = document.activeElement;
+    const owner = session;
+    const panel = $("#panel");
+    panel.inert = true;
+    const backdrop = el("div", null, "modal-backdrop");
+    const box = el("div", null, "modal-card");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", title);
+    box.setAttribute("aria-modal", "true");
+    box.append(el("h3", title), el("p", message));
+    const acts = el("div", null, "modal-actions");
+    const cancelBtn = el("button", tr("cancelBtn"), "secondary");
+    cancelBtn.type = "button";
+    const okBtn = el("button", confirmLabel, danger ? "danger" : "");
+    okBtn.type = "button";
+    const done = val => {
+      cancelConfirmation = null;
+      panel.inert = false;
+      window.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      if (previous?.isConnected) previous.focus();
+      resolve(val && owner === session);
+    };
+    cancelConfirmation = () => done(false);
+    const onKey = e => {
+      if (e.key === "Escape") done(false);
+      if (e.key === "Tab") {
+        e.preventDefault();
+        (document.activeElement === cancelBtn ? okBtn : cancelBtn).focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    backdrop.onclick = e => { if (e.target === backdrop) done(false); };
+    cancelBtn.onclick = () => done(false);
+    okBtn.onclick = () => done(true);
+    acts.append(cancelBtn, okBtn);
+    box.append(acts);
+    backdrop.append(box);
+    document.body.append(backdrop);
+    cancelBtn.focus();
+  });
+}
+
+function downloadBlob(filename, text, mime) {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function csvCell(v) {
+  const raw = String(v ?? "");
+  const s = /^[\s\u0000-\u001f]*[=+@-]/.test(raw) ? "'" + raw : raw;
+  return /[",\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
+}
 
 function formatDetails(raw) {
   try { return JSON.stringify(JSON.parse(raw), null, 2); }
@@ -22,7 +219,9 @@ function notice(text, error = false) {
 }
 
 function reset() {
+  cancelConfirmation?.();
   clearTimeout(expiry);
+  stopLiveRefresh();
   renderSeq++;
   session = data = undefined;
   selectedMusicGuildId = null;
@@ -65,17 +264,20 @@ async function run(action) {
   if (busy) return;
   busy = true;
   notice("");
-  document.querySelectorAll("button:enabled").forEach(button => { button.disabled = true; });
+  const locked = [...document.querySelectorAll("button:enabled")].filter(b => !b.closest(".modal-card"));
+  locked.forEach(button => { button.disabled = true; });
   try { await action(); }
   catch (error) { notice(error.message, true); }
   finally {
     busy = false;
-    document.querySelectorAll("button:disabled").forEach(button => { button.disabled = false; });
+    locked.forEach(button => { if (button.isConnected) button.disabled = false; });
   }
 }
 
-async function refresh() {
-  data = await api("overview");
+async function refresh(backgroundSeq) {
+  const overviewData = await api("overview");
+  if (backgroundSeq !== undefined && (backgroundSeq !== renderSeq || !liveRefresh || cancelConfirmation)) return;
+  data = overviewData;
   $("#panel").hidden = false;
   $("#login").hidden = true;
   $("#instance").textContent = data.node.name + "  ·  " + data.role + "  ·  v" + data.node.version;
@@ -88,6 +290,7 @@ async function refresh() {
     );
   }
   await render();
+  startLiveRefresh();
 }
 
 for (const form of document.querySelectorAll("#login form")) {
@@ -112,6 +315,22 @@ for (const form of document.querySelectorAll("#login form")) {
   };
 }
 $("#refresh").onclick = () => run(refresh);
+$("#auto-refresh").onclick = () => {
+  liveRefresh = !liveRefresh;
+  preference(LIVE_KEY, liveRefresh ? "1" : "0");
+  updateLiveButton();
+  if (liveRefresh) startLiveRefresh();
+  else stopLiveRefresh();
+};
+for (const btn of [$("#lang-toggle"), $("#lang-login")]) {
+  if (!btn) continue;
+  btn.onclick = () => {
+    lang = lang === "en" ? "fa" : "en";
+    preference(LANG_KEY, lang);
+    applyLocale();
+  };
+}
+applyLocale();
 $("#logout").onclick = () => run(async () => {
   try { await api("session", "DELETE"); } finally { reset(); }
 });
@@ -239,11 +458,11 @@ function check(form, title, name, checked, value = "on") {
 function editor(container, path, read, button = "Save changes", method = "PUT") {
   const form = el("form");
   const submit = el("button", button);
-  form.onsubmit = event => {
+  form.onsubmit = async event => {
     event.preventDefault();
-    const payload = read(new FormData(form));
-    if (!payload) return;
     run(async () => {
+      const payload = await read(new FormData(form));
+      if (!payload || !form.isConnected) return;
       await api(path, method, payload);
       await refresh();
       notice("Changes saved");
@@ -278,8 +497,8 @@ function fold(parent, title) {
 function action(parent, title, handler, danger = false, cls = "") {
   const button = el("button", title, cls || (danger ? "danger btn-sm" : "secondary btn-sm"));
   button.type = "button";
-  button.onclick = () => {
-    if (!danger || confirm(title + "?")) run(handler);
+  button.onclick = async () => {
+    if (!danger || await confirmDialog(title + "?", { title, confirmLabel: title, danger: true })) run(handler);
   };
   parent.append(button);
   return button;
@@ -443,10 +662,22 @@ async function overview(seq) {
   if (data.me) {
     row(hubPanel, "Signed in as " + data.me.username, "Panel role: " + titleCase(data.me.role), pill(data.me.totp_enabled ? "2FA Enabled" : "2FA Off", data.me.totp_enabled ? "ok" : "warn"));
   }
-  row(hubPanel, "Quick actions", "Jump directly to runtime configuration or music controls.", (() => {
+  row(hubPanel, "Quick actions", "Jump directly to runtime configuration, music controls, or copy a redacted diagnostic snapshot.", (() => {
     const g = el("div", null, "controls-strip");
     action(g, ".env Console", () => { location.hash = "#config"; });
     action(g, "Music Studio", () => { location.hash = "#music"; });
+    action(g, "Copy Diagnostics JSON", async () => {
+      const snap = {
+        captured_at: new Date().toISOString(),
+        version: data.node.version,
+        counts: sys?.counts,
+        backends: (data.backends || []).map(b => ({ status: b.status, healthy: b.healthy })),
+        alertCount: data.alerts?.length ?? 0,
+        system: sys && { platform: sys.platform, arch: sys.arch, storage: sys.storage },
+      };
+      await navigator.clipboard.writeText(JSON.stringify(snap, null, 2));
+      notice("Diagnostics snapshot copied to clipboard");
+    });
     return g;
   })());
   grid.append(hubPanel);
@@ -629,8 +860,8 @@ async function configView(seq) {
         if (s.has_panel_override) {
           const rstBtn = el("button", s.has_env ? "Revert to Env" : "Clear Override", "secondary btn-sm");
           rstBtn.type = "button";
-          rstBtn.onclick = () => {
-            if (!confirm("Remove panel override for " + s.key + "?")) return;
+          rstBtn.onclick = async () => {
+            if (!await confirmDialog("Remove panel override for " + s.key + "?", { title: "Reset override", confirmLabel: "Reset", danger: true })) return;
             run(async () => {
               await api("config/" + enc(s.key), "DELETE");
               notice(s.key + " reset to " + (s.has_env ? "env" : "default"));
@@ -665,7 +896,7 @@ async function configView(seq) {
         recreate_tiscord: true,
         password: "",
       }, "Sync .env to Host", async v => {
-        if (!confirm("Write saved panel overrides to deploy/.env on this host" + (v.recreate_tiscord ? " and recreate tiscord" : "") + "?")) return;
+        if (!await confirmDialog("Write saved panel overrides to deploy/.env on this host" + (v.recreate_tiscord ? " and recreate tiscord" : "") + "?", { title: "Sync .env to Host", confirmLabel: "Sync", danger: true })) return;
         const out = await api("hosts/" + enc(v.host_id) + "/actions/sync-env", "POST", {
           recreate_tiscord: Boolean(v.recreate_tiscord),
           password: v.password,
@@ -840,11 +1071,11 @@ function policy() {
   const panel = card("Membership & Primary Hub", canEditPolicy
     ? "The primary hub determines creation quotas. Changing it keeps the installation owner and host."
     : "Read-only view. Editing instance policy requires Installation Owner or Policy Admin role.");
-  const { form, submit } = editor(panel, "policy", values => {
+  const { form, submit } = editor(panel, "policy", async values => {
     const hub = values.get("primary_guild_id");
     const patch = {};
     if (hub && hub !== current.primary_guild_id) {
-      if (!confirm("Change the primary hub? Membership and server creation quotas will use the new hub.")) return;
+      if (!await confirmDialog("Change the primary hub? Membership and server creation quotas will use the new hub.", { title: "Change Primary Hub", confirmLabel: "Change Hub", danger: true })) return;
       patch.primary_guild_id = hub;
     }
     const registration = values.has("registration") ? "open" : "closed";
@@ -924,7 +1155,7 @@ function policy() {
       const choicesList = users.filter(u => u.id !== current.instance_owner_id).map(u => [u.id, u.username + " · " + u.id.slice(0, 8)]);
       if (!choicesList.length) { formHost.append(el("p", "No other non-bot accounts matched.")); return; }
       fields(formHost, { target_user_id: [choicesList[0][0], choicesList, "New installation owner"], reason: "", password: "" }, "Transfer installation owner", async v => {
-        if (!confirm("Transfer installation ownership to this account? You will be signed out immediately.")) return;
+        if (!await confirmDialog("Transfer installation ownership to this account? You will be signed out immediately.", { title: "Transfer Ownership", confirmLabel: "Transfer", danger: true })) return;
         await api("instance-owner", "POST", v);
         reset();
         notice("Installation ownership transferred. Sign in as the new owner.");
@@ -1157,7 +1388,7 @@ async function nodes() {
       voice_channel_id: ["", [["", "None"], ...hy.voice_channels.map(([id, , g, n]) => [id, g + " / " + n])], "Optional voice channel"],
       user_id: "", public_key: "", password: "",
     }, "Grant device", async v => {
-      if (!confirm("Grant regional outage access to this device?")) return;
+      if (!await confirmDialog("Grant regional outage access to this device?", { title: "Grant Regional Device", confirmLabel: "Grant", danger: false })) return;
       await api("hybrid/devices", "POST", { ...v, voice_channel_id: v.voice_channel_id || null });
       await refresh();
       notice("Regional device granted");
@@ -1170,7 +1401,7 @@ async function nodes() {
         const item = fold(devCard, d.username + " · " + d.backend + " · " + (d.session_valid ? "Valid" : "Expired"));
         item.append(el("pre", "Device ID   " + d.id + "\nPublic key  " + d.public_key));
         fields(item, { reason: "", password: "" }, "Revoke device", async v => {
-          if (!confirm("Revoke regional access for " + d.username + "?")) return;
+          if (!await confirmDialog("Revoke regional access for " + d.username + "?", { title: "Revoke Regional Device", confirmLabel: "Revoke", danger: true })) return;
           const res = await api("hybrid/devices/" + enc(d.id) + "/revoke", "POST", v);
           await refresh();
           notice(res.note || "Device revoked");
@@ -1254,8 +1485,8 @@ async function hub() {
       content.append(assetsGrid);
       const targets = members.filter(m => !m.is_bot && m.id !== g.owner_id).map(m => [m.id, m.username]);
       const panel = card("Hub ownership", "Current owner · " + (members.find(m => m.id === g.owner_id)?.username || g.owner_id) + ". Installation ownership stays unchanged.");
-      if (data.me?.role === "owner" && targets.length) fields(panel, { target_user_id: ["", targets, "New owner"], password: "" }, "Transfer ownership", v => {
-        if (confirm("Transfer Hub ownership? Enter your owner password or a fresh console code.")) return save("/transfer", "POST", v);
+      if (data.me?.role === "owner" && targets.length) fields(panel, { target_user_id: ["", targets, "New owner"], password: "" }, "Transfer ownership", async v => {
+        if (await confirmDialog("Transfer Hub ownership? Enter your owner password or a fresh console code.", { title: "Transfer Hub Ownership", confirmLabel: "Transfer", danger: true })) return save("/transfer", "POST", v);
       });
       break;
     }
@@ -1345,8 +1576,8 @@ async function hub() {
           if (!v.move_channel_id) delete v.move_channel_id;
           return save("/voice/" + enc(m.id), "POST", v);
         });
-        fields(item, { reason: "", delete_message_secs: 0 }, "Ban member", v => {
-          if (confirm("Ban " + m.username + "?")) return save(url + "?ban=true&" + new URLSearchParams(v), "DELETE");
+        fields(item, { reason: "", delete_message_secs: 0 }, "Ban member", async v => {
+          if (await confirmDialog("Ban " + m.username + "?", { title: "Ban Member", confirmLabel: "Ban", danger: true })) return save(url + "?ban=true&" + new URLSearchParams(v), "DELETE");
         });
         remove(item, "Kick " + m.username, url);
       }
@@ -1455,7 +1686,7 @@ async function updates() {
       const cancel = j.status === "draining";
       const title = cancel ? "Cancel maintenance" : interrupted ? "Revoke interrupted agent and release" : "Confirm checks and release";
       fields(block, { reason: "", password: "" }, title, async v => {
-        if (!confirm(title + "?")) return;
+        if (!await confirmDialog(title + "?", { title, confirmLabel: title, danger: true })) return;
         await api("jobs/" + enc(j.id) + "/close", "POST", { ...v, status: j.status });
         await refresh();
       });
@@ -1496,7 +1727,7 @@ async function updates() {
         const container = fold(host, label);
         const id = crypto.randomUUID();
         fields(container, { component: [parts[0], parts.map(c => [c, c])], reason: "", password: "" }, "Schedule now", async v => {
-          if (!confirm(label + " on " + h.name + " · " + v.component + " · " + h.approved + "?")) return;
+          if (!await confirmDialog(label + " on " + h.name + " · " + v.component + " · " + h.approved + "?", { title: label, confirmLabel: "Schedule", danger: true })) return;
           await api("jobs", "POST", { ...v, id, host: h.id, source_role: h.role, target_role: target, source_rev: h.revision, target_rev: h.approved });
           await refresh();
         });
@@ -1524,7 +1755,7 @@ async function updates() {
         recreate: false,
         password: "",
       }, "Restart / Recreate Service", async v => {
-        if (!confirm((v.recreate ? "Recreate " : "Restart ") + v.service + " on " + h.name + "?")) return;
+        if (!await confirmDialog((v.recreate ? "Recreate " : "Restart ") + v.service + " on " + h.name + "?", { title: "Service Action", confirmLabel: v.recreate ? "Recreate" : "Restart", danger: true })) return;
         const out = await api("hosts/" + enc(h.id) + "/actions/restart-service", "POST", {
           service: v.service,
           recreate: Boolean(v.recreate),
@@ -1540,7 +1771,7 @@ async function updates() {
           recreate_tiscord: true,
           password: "",
         }, "Sync Panel .env to Host", async v => {
-          if (!confirm("Push saved panel overrides to deploy/.env on " + h.name + "?")) return;
+          if (!await confirmDialog("Push saved panel overrides to deploy/.env on " + h.name + "?", { title: "Sync .env", confirmLabel: "Push", danger: true })) return;
           const out = await api("hosts/" + enc(h.id) + "/actions/sync-env", "POST", {
             recreate_tiscord: Boolean(v.recreate_tiscord),
             password: v.password,
@@ -1551,7 +1782,7 @@ async function updates() {
       }
     }
     if (isOwner && active?.host !== h.id) fields(fold(host, "Disconnect agent"), { password: "" }, "Revoke access", async v => {
-      if (!confirm("Revoke this host credential?")) return;
+      if (!await confirmDialog("Revoke this host credential?", { title: "Disconnect Agent", confirmLabel: "Revoke", danger: true })) return;
       await api("hosts/" + enc(h.id) + "/remove", "POST", v);
       await refresh();
     });
@@ -1662,7 +1893,7 @@ async function access() {
     twofaCard.append(setupArea);
   } else {
     fields(fold(twofaCard, "Disable 2FA"), { code: "", password: "" }, "Disable two-factor authentication", async v => {
-      if (!confirm("Disable 2FA on your panel account?")) return;
+      if (!await confirmDialog("Disable 2FA on your panel account?", { title: "Disable 2FA", confirmLabel: "Disable", danger: true })) return;
       await api("2fa/disable", "POST", v);
       await refresh();
       notice("Two-factor authentication disabled");
@@ -1684,14 +1915,14 @@ async function access() {
       const box = fold(rosterCard, m.username + " · " + titleCase(m.role) + (m.totp_enabled ? " · 2FA" : ""));
       box.append(el("p", detail));
       fields(box, { reason: "", password: "" }, "Revoke panel access", async v => {
-        if (!confirm("Revoke panel access for " + m.username + "?")) return;
+        if (!await confirmDialog("Revoke panel access for " + m.username + "?", { title: "Revoke Panel Access", confirmLabel: "Revoke", danger: true })) return;
         await api("members/" + enc(m.user_id) + "/revoke", "POST", v);
         await refresh();
         notice("Panel access revoked");
       });
       if (m.totp_enabled) {
         fields(fold(box, "Reset member 2FA"), { reason: "", password: "" }, "Reset 2FA", async v => {
-          if (!confirm("Reset 2FA for " + m.username + "?")) return;
+          if (!await confirmDialog("Reset 2FA for " + m.username + "?", { title: "Reset 2FA", confirmLabel: "Reset", danger: true })) return;
           await api("members/" + enc(m.user_id) + "/reset-2fa", "POST", v);
           await refresh();
           notice("Member 2FA reset");
@@ -1722,7 +1953,7 @@ async function access() {
         ...(hostChoices.length ? { allowed_hosts: [[], hostChoices, "Allowed hosts (Operator only; empty = all)"] } : {}),
         reason: "", password: "",
       }, "Save panel role", async v => {
-        if (!confirm("Grant " + v.role + " access to this account?")) return;
+        if (!await confirmDialog("Grant " + v.role + " access to this account?", { title: "Grant Panel Role", confirmLabel: "Grant", danger: false })) return;
         await api("members", "POST", { ...v, allowed_hosts: v.allowed_hosts || [] });
         await refresh();
         notice("Panel administrator saved");
@@ -1753,7 +1984,31 @@ async function historyList(limit = 50) {
         notice("Signed out " + res.revoked + " other session(s)");
       }, true);
     }
-    const list = card("Activity & audit log", "Search up to 200 recorded administrative changes.");
+    const countBadge = pill("0 events", "info");
+    let currentEvents = [];
+    const expJsonBtn = el("button", "Export JSON", "secondary btn-sm");
+    expJsonBtn.type = "button";
+    expJsonBtn.onclick = () => {
+      const payload = currentEvents.map(([at, actor, act, target, details]) => ({
+        timestamp: new Date(at * 1000).toISOString(),
+        unix: at,
+        actor,
+        action: act,
+        target,
+        details: (() => { try { return JSON.parse(details); } catch { return details; } })(),
+      }));
+      downloadBlob("tiscord-audit-" + new Date().toISOString().slice(0, 10) + ".json", JSON.stringify(payload, null, 2), "application/json");
+    };
+    const expCsvBtn = el("button", "Export CSV", "secondary btn-sm");
+    expCsvBtn.type = "button";
+    expCsvBtn.onclick = () => {
+      const header = ["timestamp", "actor", "action", "target", "details"].join(",");
+      const body = currentEvents.map(([at, actor, act, target, details]) => [
+        new Date(at * 1000).toISOString(), actor, act, target, details,
+      ].map(csvCell).join(","));
+      downloadBlob("tiscord-audit-" + new Date().toISOString().slice(0, 10) + ".csv", [header, ...body].join("\n"), "text/csv;charset=utf-8");
+    };
+    const list = card("Activity & audit log", "Exports contain the current results and may include sensitive audit data.", [countBadge, expJsonBtn, expCsvBtn]);
     const bar = el("form", null, "toolbar");
     const qInput = el("input");
     qInput.placeholder = "Search actor, action, target, or details";
@@ -1762,11 +2017,22 @@ async function historyList(limit = 50) {
     const btn = el("button", "Search");
     const rowsBox = el("div");
     const renderEvents = events => {
+      currentEvents = events;
+      countBadge.textContent = events.length + " events";
       rowsBox.replaceChildren();
       if (!events.length) { rowsBox.append(el("p", "No matching events.")); return; }
       for (const [at, actor, act, target, details] of events) {
         const item = el("details");
-        item.append(el("summary", act + " · " + target), el("pre", formatDetails(details)));
+        const formatted = formatDetails(details);
+        const evHead = el("div", null, "event-head");
+        evHead.append(el("small", "Event payload"));
+        const cpBtn = el("button", "Copy JSON", "secondary btn-sm");
+        cpBtn.type = "button";
+        cpBtn.onclick = () => {
+          void navigator.clipboard?.writeText(formatted).then(() => notice("Event JSON copied")).catch(() => notice("Could not copy", true));
+        };
+        evHead.append(cpBtn);
+        item.append(el("summary", act + " · " + target), evHead, el("pre", formatted));
         row(rowsBox, actor, new Date(at * 1000).toLocaleString(), item);
       }
     };
@@ -1798,6 +2064,7 @@ async function historyList(limit = 50) {
 // ---------- ROUTER ----------
 async function render() {
   if (!data) return;
+  cancelConfirmation?.();
   const seq = ++renderSeq;
   const current = nav.find(a => a.hash === location.hash) || nav[0];
   for (const a of nav) {
