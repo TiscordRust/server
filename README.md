@@ -2,7 +2,9 @@
 
 Rust and Axum API, WebSocket events, SQLite storage, administration, LiveKit coordination and regional deployment tools.
 
-[Desktop downloads](https://github.com/TiscordRust/client/releases/latest) · [Client source](https://github.com/TiscordRust/client) · [Documentation](https://github.com/TiscordRust/docs) · [Music bot](https://github.com/TiscordRust/tiscord-music-bot)
+[Desktop downloads](https://tiscordrust.github.io/#/en/join) · [Client source](https://github.com/TiscordRust/client) · [Documentation](https://github.com/TiscordRust/docs) · [Music bot](https://github.com/TiscordRust/music-bot)
+
+[Install](#install-the-stable-release) · [Administration](#superadmin-panel-admin) · [Music](#standalone-music-bot) · [Updates](#updates) · [Development](#development)
 
 ## Install the Stable Release
 
@@ -20,6 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/TiscordRust/deploy/main/install.sh 
 | API, SQLite and uploads | 2 · Core | Choose local web and local media independently. |
 | Separate browser host | 3 · Web | [Configure the allowed origin on Core first](https://tiscordrust.github.io/#/en/split). |
 | Additional country | 4 · Media node | [Pair a LiveKit destination](https://tiscordrust.github.io/#/en/voice). |
+| Player on a separate host | 5 · Music bot | [Link a bot account](https://tiscordrust.github.io/#/en/music). |
 
 Allow TCP 80 and 443 on public hosts. Media hosts also need TCP 7881 and UDP 3478, 40000–40999 and 50000–50100. On Core, open the printed HTTPS address followed by /admin/ and use a private terminal for the generated owner login.
 
@@ -86,7 +89,13 @@ Back up SQLite and uploads together before installing this version. Ask users to
 
 ## Standalone Music Bot
 
-Tiscord hosts the player panel and checks membership, roles and app permissions. The [standalone Rust music bot](https://github.com/TiscordRust/tiscord-music-bot) owns its database, search, playlists, queue and audio cache. It can run on a separate machine with outbound HTTPS and WebSocket access.
+![The music bot console with a connected community](https://raw.githubusercontent.com/TiscordRust/docs/main/screenshots/music-console.png)
+
+For managed installs choose **7** in EZ or Core settings. After creating a bot account and linking it, run `sudo /opt/tiscord-deploy/manage music-link` and enter the token privately. Use `manage check` to check the bridge. The [full guide](https://tiscordrust.github.io/#/en/music) covers tunnelling to the console.
+
+### Manual deployment
+
+Tiscord hosts the player panel and checks membership, roles and app permissions. The [standalone Rust music bot](https://github.com/TiscordRust/music-bot) owns its database, search, playlists, queue and audio cache. It can run on a separate machine with outbound HTTPS and WebSocket access.
 
 1. Deploy a Tiscord build with the music bridge. Open **Bot Apps / Bots & Apps / My Bot Accounts**, create a dedicated account, save the one-time token and click **Link music only**. You must own the bot and have Manage Server permission.
 2. In the bot repository copy `.env.example` to `.env`. Set `TISCORD_URL` to the server origin without `/api`, set `TISCORD_BOT_TOKEN` and choose a strong `MUSIC_BOT_ADMIN_PASSWORD`.
@@ -201,6 +210,24 @@ Set `TISCORD_PUBLIC_URL` to the exact origins users open (e.g. `https://chat.exa
 </details>
 
 ---
+
+## Download Tiscord
+
+<p align="center">
+  <a href="https://tiscordrust.github.io/#/en/join"><img src="https://img.shields.io/badge/Find_my_download-5948EC?style=for-the-badge&logo=github&logoColor=white" alt="Find my download"></a>
+  <a href="https://tiscordrust.github.io/#/fa/join"><strong>دانلود پیشنهادی برای دستگاه من</strong></a>
+</p>
+
+The download page checks your browser for the operating system and processor. Choose manually if you are downloading for another machine.
+
+| Platform | Processor | Packages |
+| :--- | :--- | :--- |
+| 🪟 [Windows](https://tiscordrust.github.io/#/en/join/windows) | x64 · ARM64 | EXE · MSI where available |
+| 🍎 [macOS](https://tiscordrust.github.io/#/en/join/macos) | Apple silicon · Intel | DMG |
+| 🐧 [Linux](https://tiscordrust.github.io/#/en/join/linux) | x64 · ARM64 | AppImage · DEB · RPM |
+| 🌐 [Web & mobile](https://tiscordrust.github.io/#/en/join/web) | Android · iOS · desktop | Open your community’s HTTPS address |
+
+Package availability varies by release. [Browse all releases](https://github.com/TiscordRust/client/releases) or [verify a download with SHA256SUMS](https://github.com/TiscordRust/client/releases/latest/download/SHA256SUMS).
 
 ## Development
 
