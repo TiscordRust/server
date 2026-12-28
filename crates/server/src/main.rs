@@ -233,6 +233,7 @@ pub fn router(state: AppState) -> Router {
     let public_api = Router::new()
         .route("/openapi.json", get(openapi::openapi_json))
         .route("/docs", get(openapi::swagger_docs_html))
+        .route("/docs/app.js", get(openapi::swagger_docs_js))
         .route(
             "/peers/exchange",
             post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)),
@@ -9489,6 +9490,22 @@ mod tests {
             .unwrap();
         let res_docs = app.clone().oneshot(req_docs).await.unwrap();
         assert_eq!(res_docs.status(), StatusCode::OK);
+        let script = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/docs/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(script.status(), StatusCode::OK);
+        assert_eq!(
+            script.headers()["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(script.headers()["x-content-type-options"], "nosniff");
 
         // S04: /metrics returns Prometheus text format containing our recorded sample request.
         let req_metrics = Request::builder()

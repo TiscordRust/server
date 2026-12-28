@@ -3124,24 +3124,92 @@ pub async fn openapi_json() -> Json<Value> {
     Json(build_openapi_spec())
 }
 
+pub async fn swagger_docs_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_str!("../assets/docs.js"),
+    )
+}
+
 pub async fn swagger_docs_html() -> impl IntoResponse {
     const HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tiscord API v1 Docs</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 24px; background: #111418; color: #e6e8ec; }
-    a { color: #60a5fa; }
-    code { background: #1e242c; padding: 2px 6px; border-radius: 4px; }
-    pre { background: #181d24; padding: 14px; border-radius: 8px; overflow: auto; }
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14; --surface: #131823; --elev: #1a2030; --line: #252d40;
+      --text: #eef1f8; --muted: #8f98b0; --accent: #6366f1;
+      --ok: #10b981; --warn: #f59e0b; --bad: #ef4444; --info: #38bdf8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.55 Inter, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 64px; display: grid; gap: 18px; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    h2 { margin: 0; font-size: 1.02rem; }
+    p { margin: 4px 0 0; }
+    .muted { color: var(--muted); font-size: .86rem; }
+    .doc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+    .row-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn, .btn-sm, .chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 9px;
+      border: 1px solid var(--line); background: var(--elev); color: var(--text); text-decoration: none;
+      font: 600 .82rem/1 inherit; cursor: pointer;
+    }
+    .btn:hover, .btn-sm:hover, .chip:hover { border-color: var(--accent); }
+    .btn-sm { padding: 5px 10px; font-size: .76rem; }
+    .controls { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 10px; align-items: center; }
+    .controls input, .controls select {
+      width: 100%; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--line);
+      background: var(--surface); color: var(--text); font: inherit;
+    }
+    .pill-bar { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip.active { background: #6366f128; border-color: var(--accent); color: #c7cbff; }
+    .badge, .verb {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font: 700 .72rem/1.4 var(--mono); background: var(--elev); border: 1px solid var(--line); color: #cbd2e6;
+    }
+    .badge.ok, .verb.m-get { background: #10b98120; border-color: #10b98155; color: #6ee7b7; }
+    .badge.warn, .verb.m-put, .verb.m-patch { background: #f59e0b20; border-color: #f59e0b55; color: #fcd34d; }
+    .badge.bad, .verb.m-delete { background: #ef444422; border-color: #ef444455; color: #fca5a5; }
+    .badge.indigo, .verb.m-post { background: #6366f124; border-color: #6366f155; color: #b7bcff; }
+    .ep-list, .tag-group { display: grid; gap: 10px; }
+    .tag-head { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    details.ep, details.schema-box, details.schema-item {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 11px; overflow: hidden;
+    }
+    summary.ep-sum {
+      list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 11px 14px;
+    }
+    summary.ep-sum::-webkit-details-marker { display: none; }
+    .ep-path { font: 600 .84rem var(--mono); color: #e2e8ff; }
+    .ep-desc { color: var(--muted); font-size: .84rem; margin-inline-end: auto; }
+    .ep-body { padding: 12px 14px 14px; border-top: 1px solid var(--line); display: grid; gap: 10px; background: #0e121b; }
+    .resp-list { display: grid; gap: 6px; }
+    .resp-row { display: flex; align-items: center; gap: 8px; }
+    .curl-head { display: flex; justify-content: space-between; align-items: center; }
+    pre { margin: 0; padding: 11px 13px; border-radius: 8px; background: #090c12; border: 1px solid var(--line); font: .78rem/1.5 var(--mono); overflow-x: auto; color: #dbe2ff; }
+    details.schema-box > summary, details.schema-item > summary { padding: 11px 14px; cursor: pointer; font-weight: 600; }
+    .schema-grid { display: grid; gap: 8px; padding: 0 14px 14px; }
+    .empty { padding: 28px; text-align: center; border: 1px dashed var(--line); border-radius: 11px; color: var(--muted); }
+    @media (max-width: 720px) { .controls { grid-template-columns: 1fr; } }
   </style>
+  <script src="/api/v1/docs/app.js" defer></script>
 </head>
 <body>
-  <h1>Tiscord OpenAPI v1</h1>
-  <p>Machine-readable OpenAPI 3.1 schema: <a href="/api/v1/openapi.json"><code>/api/v1/openapi.json</code></a></p>
-  <p>Every public endpoint is mounted identically under <code>/api/v1/*</code> and backward-compatible <code>/api/*</code>.</p>
-  <p>All error responses include both human-readable <code>error</code> and machine-readable <code>code</code> fields, plus an <code>X-Request-Id</code> response header.</p>
+  <main id="explorer">
+    <h1>Tiscord OpenAPI v1</h1>
+    <p class="muted">Loading <a href="/api/v1/openapi.json">/api/v1/openapi.json</a>…</p>
+  </main>
 </body>
 </html>"#;
     (
