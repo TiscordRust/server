@@ -554,17 +554,51 @@ async fn handle_bot_socket(
                         }
                         let mut state = v["state"].clone();
                         state["my_role"] = Value::Null;
-                        let ch_id = state["settings"]["channel_id"].as_str();
-                        let listeners =
-                            crate::music::count_voice_listeners(&s, guild_id, ch_id).await;
-                        decorate_state_payload(
-                            &s.config.jwt_secret,
-                            guild_id,
-                            &mut state,
-                            listeners,
-                        );
-                        crate::roles::broadcast_guild_event(&s, guild_id, "music.state", &state)
-                            .await;
+                        let ch_id = v["channel_id"]
+                            .as_str()
+                            .or_else(|| state["channel_id"].as_str())
+                            .or_else(|| state["settings"]["channel_id"].as_str())
+                            .map(str::trim)
+                            .filter(|c| !c.is_empty())
+                            .map(String::from);
+                        if let Some(ref cid) = ch_id {
+                            // Scope room playback broadcasts strictly to participants in that voice channel.
+                            let in_chan = s.hub.voice_in_channel(cid).await;
+                            decorate_state_payload(
+                                &s.config.jwt_secret,
+                                guild_id,
+                                &mut state,
+                                in_chan.len(),
+                            );
+                            let mut seen = std::collections::HashSet::new();
+                            for vs in in_chan {
+                                if seen.insert(vs.user_id.clone()) {
+                                    s.hub.send(&vs.user_id, "music.state", &state).await;
+                                }
+                            }
+                        } else {
+                            // Guild-wide settings/playlist refresh for guild members not currently in voice.
+                            decorate_state_payload(&s.config.jwt_secret, guild_id, &mut state, 0);
+                            let in_voice: std::collections::HashSet<String> = s
+                                .hub
+                                .voice_in_guild(guild_id)
+                                .await
+                                .into_iter()
+                                .map(|vs| vs.user_id)
+                                .collect();
+                            let members: Vec<(String,)> = sqlx::query_as(
+                                "SELECT user_id FROM guild_members WHERE guild_id = ?",
+                            )
+                            .bind(guild_id)
+                            .fetch_all(&s.db)
+                            .await
+                            .unwrap_or_default();
+                            for (uid,) in members {
+                                if !in_voice.contains(&uid) {
+                                    s.hub.send(&uid, "music.state", &state).await;
+                                }
+                            }
+                        }
                     }
                     Some("ping") => {
                         let _ = out_tx

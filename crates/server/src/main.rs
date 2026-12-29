@@ -11592,10 +11592,10 @@ mod tests {
         let state = test_state().await;
         let app = router(state.clone());
 
-        let (t_owner, _owner_id) = register(&app, "music_owner").await;
+        let (t_owner, owner_id) = register(&app, "music_owner").await;
         reserve_primary(&state).await;
         let (t_dj, dj_id) = register(&app, "music_dj").await;
-        let (t_user, _user_id) = register(&app, "music_listener").await;
+        let (t_user, user_id) = register(&app, "music_listener").await;
 
         let (st_g, g) = call(
             &app,
@@ -11750,6 +11750,45 @@ mod tests {
                 }
             })
         };
+        // Playing/queuing while not connected to a voice channel must be rejected.
+        let (st_no_voice, _) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_user),
+            mk_track("Blocked", "https://youtu.be/blocked"),
+        )
+        .await;
+        assert_eq!(st_no_voice, StatusCode::BAD_REQUEST);
+
+        // Put listener + DJ in voice room A, and owner in a different voice room B.
+        let join_vc = |uid: &str, uname: &str, cid: &str| crate::hub::VoiceState {
+            user_id: uid.to_string(),
+            username: uname.to_string(),
+            guild_id: gid.clone(),
+            channel_id: cid.to_string(),
+            camera_on: false,
+            sharing: false,
+            self_muted: false,
+            self_deafened: false,
+            server_muted: false,
+            server_deafened: false,
+            priority: false,
+            socket: 1,
+        };
+        state
+            .hub
+            .voice_join(join_vc(&user_id, "music_listener", "vc-room-a"))
+            .await;
+        state
+            .hub
+            .voice_join(join_vc(&dj_id, "music_dj", "vc-room-a"))
+            .await;
+        state
+            .hub
+            .voice_join(join_vc(&owner_id, "music_owner", "vc-room-b"))
+            .await;
+
         let (s1, q1) = call(
             &app,
             "POST",
@@ -11818,6 +11857,33 @@ mod tests {
         assert_eq!(q3["state"]["queue"][0]["title"], "U1");
         assert_eq!(q3["state"]["queue"][1]["title"], "D1");
         assert_eq!(q3["state"]["queue"][2]["title"], "U2");
+
+        // Room B plays its own independent track without interfering with Room A.
+        let (sb, qb) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_owner),
+            mk_track("Room B Exclusive", "https://youtu.be/roomb"),
+        )
+        .await;
+        assert_eq!(sb, StatusCode::OK);
+        assert_eq!(qb["state"]["channel_id"], "vc-room-b");
+        assert_eq!(qb["state"]["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            qb["state"]["playback"]["current_track"]["title"],
+            "Room B Exclusive"
+        );
+        let (_, st_room_a) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/music/state"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_room_a["channel_id"], "vc-room-a");
+        assert_eq!(st_room_a["playback"]["current_track"]["title"], "U1");
 
         // Listener cannot force-skip, clear, or remove DJ's track.
         let (st_fskip, _) = call(
