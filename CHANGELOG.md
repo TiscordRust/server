@@ -4,6 +4,15 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-29 (Stable)
+
+### Added
+- Scoped Music Bot playback, queues, vote-skip counts, and `music.state` WebSocket broadcasts to each participant's active voice channel so different voice rooms in the same server can play independent music simultaneously.
+- Required active voice channel membership for music playback and queue mutations, automatically syncing room state on voice join and notifying the music bot on voice leave.
+
+### Fixed
+- Added `Content-Length` headers on `206 Partial Content` audio stream responses for cleaner browser seeking and range playback.
+
 ## [0.5.6] - 2026-12-29 (Stable)
 
 ### Changed
