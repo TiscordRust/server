@@ -4114,6 +4114,19 @@ pub(crate) async fn broadcast_voice_state(
     // Always notify the participant themselves even if their permission was just revoked.
     if !joined {
         s.hub.send(&v.user_id, "voice.state", &payload).await;
+        tokio::spawn(crate::music::on_voice_member_left(
+            s.clone(),
+            guild_id.to_string(),
+            v.channel_id.clone(),
+            v.user_id.clone(),
+        ));
+    } else {
+        tokio::spawn(crate::music::on_voice_member_joined(
+            s.clone(),
+            guild_id.to_string(),
+            v.channel_id.clone(),
+            v.user_id.clone(),
+        ));
     }
 }
 

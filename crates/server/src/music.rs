@@ -209,27 +209,116 @@ async fn lookup_username(s: &AppState, user_id: &str) -> String {
 
 pub async fn count_voice_listeners(
     s: &AppState,
-    guild_id: &str,
+    _guild_id: &str,
     channel_id: Option<&str>,
 ) -> usize {
-    if let Some(cid) = channel_id {
-        let count = s.hub.voice_in_channel(cid).await.len();
-        if count > 0 {
-            return count;
-        }
+    match channel_id.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cid) => s.hub.voice_in_channel(cid).await.len(),
+        None => 0,
     }
-    s.hub.voice_in_guild(guild_id).await.len()
 }
 
-async fn actor_json(s: &AppState, guild_id: &str, user_id: &str, role: MusicRole) -> Value {
+async fn user_voice_channel_in_guild(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+) -> Option<String> {
+    s.hub
+        .voice_get(user_id)
+        .await
+        .filter(|vs| vs.guild_id == guild_id && !vs.channel_id.is_empty())
+        .map(|vs| vs.channel_id)
+}
+
+async fn require_voice_channel(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<String> {
+    user_voice_channel_in_guild(s, guild_id, user_id)
+        .await
+        .ok_or(ApiError::BadRequest(
+            "Join a voice channel in this server to play or control music",
+        ))
+}
+
+async fn actor_json(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    role: MusicRole,
+    channel_id: Option<&str>,
+) -> Value {
     let username = lookup_username(s, user_id).await;
-    let listeners = count_voice_listeners(s, guild_id, None).await;
+    let listeners = count_voice_listeners(s, guild_id, channel_id).await;
     json!({
         "id": user_id,
         "username": username,
         "role": role.as_str(),
         "listeners": listeners,
+        "channel_id": channel_id,
     })
+}
+
+pub async fn on_voice_member_joined(
+    s: AppState,
+    guild_id: String,
+    channel_id: String,
+    user_id: String,
+) {
+    if channel_id.is_empty() {
+        return;
+    }
+    let Ok(Some(_)) = s.music_bridge.bot_for_guild(&s.db, &guild_id).await else {
+        return;
+    };
+    let Ok(role) = resolve_music_role(&s, &guild_id, &user_id).await else {
+        return;
+    };
+    let actor = actor_json(&s, &guild_id, &user_id, role, Some(&channel_id)).await;
+    if let Ok(state) = call_state_rpc(
+        &s,
+        &guild_id,
+        "get_state",
+        actor,
+        json!({ "channel_id": channel_id }),
+    )
+    .await
+    {
+        s.hub.send(&user_id, "music.state", &state).await;
+    }
+}
+
+pub async fn on_voice_member_left(
+    s: AppState,
+    guild_id: String,
+    channel_id: String,
+    user_id: String,
+) {
+    if channel_id.is_empty() {
+        return;
+    }
+    let Ok(Some(_)) = s.music_bridge.bot_for_guild(&s.db, &guild_id).await else {
+        return;
+    };
+    let remaining = s.hub.voice_in_channel(&channel_id).await.len();
+    let actor = json!({
+        "id": user_id,
+        "username": "",
+        "role": "member",
+        "listeners": remaining,
+        "channel_id": channel_id,
+    });
+    let _ = s
+        .music_bridge
+        .call_rpc(
+            &s.db,
+            &guild_id,
+            "voice_member_left",
+            actor,
+            json!({
+                "channel_id": channel_id,
+                "user_id": user_id,
+                "remaining_listeners": remaining,
+            }),
+        )
+        .await;
 }
 
 async fn call_state_rpc(
@@ -259,8 +348,14 @@ async fn call_state_rpc(
         return Err(ApiError::ServiceUnavailable("invalid music bot response"));
     }
     state["my_role"] = role;
-    let listeners =
-        count_voice_listeners(s, guild_id, state["settings"]["channel_id"].as_str()).await;
+    let listeners = count_voice_listeners(
+        s,
+        guild_id,
+        state["channel_id"]
+            .as_str()
+            .or_else(|| state["settings"]["channel_id"].as_str()),
+    )
+    .await;
     decorate_state_payload(&s.config.jwt_secret, guild_id, state, listeners);
     if op == "queue_playlist" {
         return Ok(state.take());
@@ -304,6 +399,7 @@ pub struct ArtistRadioBody {
     #[serde(default = "default_true")]
     pub shuffle: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     pub channel_id: Option<String>,
 }
 fn default_radio_count() -> usize {
@@ -336,6 +432,7 @@ pub struct EnqueueBody {
     #[serde(default)]
     pub play_next: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     pub channel_id: Option<String>,
 }
 
@@ -421,9 +518,17 @@ pub async fn get_music_state(
     AxumPath(guild_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = user_voice_channel_in_guild(&s, &guild_id, &me).await;
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     Ok(Json(
-        call_state_rpc(&s, &guild_id, "get_state", actor, json!({})).await?,
+        call_state_rpc(
+            &s,
+            &guild_id,
+            "get_state",
+            actor,
+            json!({ "channel_id": channel_id }),
+        )
+        .await?,
     ))
 }
 
@@ -441,7 +546,8 @@ pub async fn search_music(
         20,
         "too many searches — wait a moment",
     )?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = user_voice_channel_in_guild(&s, &guild_id, &me).await;
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     let res = s
         .music_bridge
         .call_rpc(
@@ -469,7 +575,8 @@ pub async fn search_artists(
         20,
         "too many artist searches — wait a moment",
     )?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = user_voice_channel_in_guild(&s, &guild_id, &me).await;
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     let res = s
         .music_bridge
         .call_rpc(
@@ -490,6 +597,7 @@ pub async fn start_artist_radio(
     Json(b): Json<ArtistRadioBody>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-radio",
         &me,
@@ -497,12 +605,12 @@ pub async fn start_artist_radio(
         10,
         "too many radio requests — wait a moment",
     )?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     let payload = json!({
         "artists": b.artists,
         "count": b.count,
         "shuffle": b.shuffle,
-        "channel_id": b.channel_id,
+        "channel_id": channel_id,
     });
     Ok(Json(
         call_state_rpc(&s, &guild_id, "artist_radio", actor, payload).await?,
@@ -516,6 +624,7 @@ pub async fn enqueue_music(
     Json(b): Json<EnqueueBody>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
     s.action_limiter.check(
         "music-enqueue",
         &me,
@@ -523,13 +632,13 @@ pub async fn enqueue_music(
         30,
         "too many queue requests — wait a moment",
     )?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     let payload = json!({
         "query": b.query,
         "source": b.source,
         "track": b.track,
         "play_next": b.play_next,
-        "channel_id": b.channel_id,
+        "channel_id": channel_id,
     });
     Ok(Json(
         call_state_rpc(&s, &guild_id, "enqueue", actor, payload).await?,
@@ -543,11 +652,13 @@ pub async fn move_queue_track(
     Json(b): Json<MoveBody>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     let payload = json!({
         "track_id": track_id,
         "direction": b.direction,
         "to_index": b.to_index,
+        "channel_id": channel_id,
     });
     Ok(Json(
         call_state_rpc(&s, &guild_id, "move_track", actor, payload).await?,
@@ -560,14 +671,15 @@ pub async fn remove_queue_track(
     AxumPath((guild_id, track_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     Ok(Json(
         call_state_rpc(
             &s,
             &guild_id,
             "remove_track",
             actor,
-            json!({ "track_id": track_id }),
+            json!({ "track_id": track_id, "channel_id": channel_id }),
         )
         .await?,
     ))
@@ -579,9 +691,17 @@ pub async fn clear_queue(
     AxumPath(guild_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     Ok(Json(
-        call_state_rpc(&s, &guild_id, "clear_queue", actor, json!({})).await?,
+        call_state_rpc(
+            &s,
+            &guild_id,
+            "clear_queue",
+            actor,
+            json!({ "channel_id": channel_id }),
+        )
+        .await?,
     ))
 }
 
@@ -592,7 +712,8 @@ pub async fn control_music(
     Json(b): Json<ControlBody>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     let payload = json!({
         "action": b.action,
         "position_ms": b.position_ms,
@@ -600,6 +721,7 @@ pub async fn control_music(
         "repeat_mode": b.repeat_mode,
         "queue_mode": b.queue_mode,
         "track_id": b.track_id,
+        "channel_id": channel_id,
     });
     Ok(Json(
         call_state_rpc(&s, &guild_id, "control", actor, payload).await?,
@@ -618,7 +740,8 @@ pub async fn update_music_settings(
             "Manage Server permission required to change Music Bot settings",
         ));
     }
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = user_voice_channel_in_guild(&s, &guild_id, &me).await;
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     Ok(Json(apply_settings(&s, &guild_id, actor, b).await?))
 }
 
@@ -653,6 +776,14 @@ async fn apply_settings(
         mirror_dj_role_id(s, guild_id, id.as_deref()).await?;
     }
     Ok(result)
+}
+
+fn content_range_length(cr: &str) -> Option<u64> {
+    let range_spec = cr.strip_prefix("bytes ")?.split('/').next()?;
+    let (start_s, end_s) = range_spec.split_once('-')?;
+    let start = start_s.parse::<u64>().ok()?;
+    let end = end_s.parse::<u64>().ok()?;
+    (end >= start).then_some(end - start + 1)
 }
 
 pub async fn stream_track(
@@ -692,6 +823,9 @@ pub async fn stream_track(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "private, max-age=3600");
     if let Some(cr) = stream.content_range {
+        if let Some(len) = content_range_length(&cr) {
+            builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+        }
         builder = builder.header(header::CONTENT_RANGE, cr);
     } else if let Some(total) = stream.total_length {
         builder = builder.header(header::CONTENT_LENGTH, total.to_string());
@@ -708,12 +842,18 @@ pub async fn create_playlist(
     Json(b): Json<CreatePlaylistBody>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = if b.save_current_queue {
+        Some(require_voice_channel(&s, &guild_id, &me).await?)
+    } else {
+        user_voice_channel_in_guild(&s, &guild_id, &me).await
+    };
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     let payload = json!({
         "name": b.name,
         "description": b.description,
         "source_url": b.source_url,
         "from_queue": b.save_current_queue,
+        "channel_id": channel_id,
     });
     Ok(Json(
         call_state_rpc(&s, &guild_id, "create_playlist", actor, payload).await?,
@@ -726,14 +866,15 @@ pub async fn delete_playlist(
     AxumPath((guild_id, playlist_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = user_voice_channel_in_guild(&s, &guild_id, &me).await;
+    let actor = actor_json(&s, &guild_id, &me, role, channel_id.as_deref()).await;
     Ok(Json(
         call_state_rpc(
             &s,
             &guild_id,
             "delete_playlist",
             actor,
-            json!({ "playlist_id": playlist_id }),
+            json!({ "playlist_id": playlist_id, "channel_id": channel_id }),
         )
         .await?,
     ))
@@ -745,14 +886,15 @@ pub async fn queue_playlist(
     AxumPath((guild_id, playlist_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let role = resolve_music_role(&s, &guild_id, &me).await?;
-    let actor = actor_json(&s, &guild_id, &me, role).await;
+    let channel_id = require_voice_channel(&s, &guild_id, &me).await?;
+    let actor = actor_json(&s, &guild_id, &me, role, Some(&channel_id)).await;
     Ok(Json(
         call_state_rpc(
             &s,
             &guild_id,
             "queue_playlist",
             actor,
-            json!({ "playlist_id": playlist_id }),
+            json!({ "playlist_id": playlist_id, "channel_id": channel_id }),
         )
         .await?,
     ))
